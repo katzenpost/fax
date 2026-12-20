@@ -9,10 +9,12 @@ one you have no secure channel to. One machine plays the file as sound, the
 other listens. It is one way only: one process sends or receives, never both,
 with no acknowledgements and no back channel.
 
-**There is no encryption.** Anyone in earshot can record and decode the file.
-What fax does give you is a check that the file arrived intact: both ends print
-the file's BLAKE2b-256 hash in groups of four. Compare them by eye, or read
-them aloud, before you trust the file.
+**Without a passphrase there is no encryption.** Anyone in earshot can record
+and decode the file. With a shared passphrase on both ends (see
+[Encryption](#encryption)), the file and its name are encrypted and
+authenticated. Either way, both ends print the file's BLAKE2b-256 hash in
+groups of four. Compare them by eye, or read them aloud, before you trust the
+file.
 
 ## Usage
 
@@ -49,6 +51,53 @@ microphone error, and what to try next. Then run `fax send` again.
 after 60 seconds with nothing heard once a transmission has begun, or on
 Ctrl-C.
 
+## Encryption
+
+```sh
+fax send report.txt --passphrase-file pass.txt   # on the sending machine
+fax recv --passphrase-file pass.txt              # on the receiving machine
+fax send report.txt --passphrase                 # type the passphrase instead (twice)
+fax recv --passphrase
+```
+
+`--passphrase-file FILE` reads the passphrase from FILE, less one trailing
+newline. `--passphrase` reads it from the terminal without echo; fax asks for a
+passphrase only when given that flag.
+
+The sender draws a random salt and stretches the passphrase into a key with
+Argon2id, then seals the whole file, with its name, with XChaCha20-Poly1305
+under a random nonce before cutting it into chunks. The header carries
+everything but the passphrase that the receiver needs: the KDF's name and cost
+parameters, the salt, the AEAD's name and the nonce. The AEAD authenticates the
+header along with the file, so changing either is caught. A fresh salt means a
+fresh key for every transmission, even of the same file with the same
+passphrase. The receiver derives the key, decrypts, and saves the file under
+the name it decrypts.
+
+- `--kdf-profile` (`send`): `rfc9106-low-memory` (the default: Argon2id with
+  64 MiB, 3 passes, 4 lanes), or `rfc9106` (2 GiB, 1 pass, 4 lanes), stronger
+  but too much for small machines. Both are RFC 9106's recommendations.
+- `--kdf`, `--aead` (`send`): another passphrase KDF or AEAD by its hpqc name,
+  e.g. `--aead AES-256-GCM-SIV`. The defaults are `Argon2id` and
+  `XChaCha20-Poly1305`. An AEAD whose nonces may never repeat
+  (ChaCha20-Poly1305) gets a fixed nonce, which is safe only because every key
+  seals exactly one file.
+- `--max-kdf-memory MIB` (`recv`, default 2048): the most memory the sender's
+  KDF parameters may ask for. The receiver checks the header's parameters
+  against it before deriving anything, so a header cannot make it allocate
+  without bound.
+
+A receiver with a passphrase accepts only an encrypted file, and one without a
+passphrase refuses an encrypted file as soon as its header arrives. A wrong
+passphrase, or a file or header altered on the way, fails decryption: `recv`
+saves nothing, exits non-zero, and says so in its report.
+
+Every cryptographic primitive (the BLAKE2b-256 hash, the KDF and the AEAD)
+comes from [hpqc](https://github.com/katzenpost/hpqc)'s scheme registries,
+chosen by name, so the names on the wire can change without changing the
+format. A passphrase only protects as well as it resists guessing: Argon2id
+slows guessing, but a short or common passphrase still falls.
+
 ## Speed
 
 ggwave carries at most 140 bytes per transmission. fax files are at most
@@ -74,31 +123,45 @@ On FreeBSD (and HardenedBSD, DragonFly) fax uses OSS directly through
 WASAPI on Windows. It plays and records 16-bit mono at 48 kHz where the device
 allows, and whatever rate the device offers otherwise.
 
-## Wire format (version 1)
+## Wire format (version 2)
 
 Each ggwave transmission carries one packet of at most 140 bytes. Integers are
 big-endian.
 
 ```text
-version  u8       1
+version  u8       2
 kind     u8       'H' header, 'D' data
-file id  [u8; 4]  the first 4 bytes of the file's BLAKE2b-256
+file id  [u8; 4]  the first 4 bytes of the sent bytes' BLAKE2b-256
 body     ...
 crc      u32      CRC-32 (IEEE) of every byte before it
 ```
 
-- Header body: `size u32`, `chunk size u8` (128), `flags u8`, the whole
-  BLAKE2b-256 (`[u8; 32]`), then the file name in UTF-8 (at most 92 bytes).
-  Flag bit 0 marks the sender's last packet; other bits are zero.
+- Header body: `size u32` (of the bytes sent), `chunk size u8` (128),
+  `flags u8`, the whole BLAKE2b-256 of the bytes sent (`[u8; 32]`), then the
+  rest. Flag bit 0 marks the sender's last packet, flag bit 1 an encrypted
+  file; other bits are zero.
+  - Unencrypted, the rest is the file name in UTF-8 (at most 92 bytes), and the
+    bytes sent are the file.
+  - Encrypted, the rest is five fields, each a `u8` length and then its bytes:
+    the KDF's name (`Argon2id`), its parameters (`m=65536,t=3,p=4`), the salt,
+    the AEAD's name (`XChaCha20-Poly1305`) and the nonce; at most 92 bytes in
+    all. The bytes sent are the AEAD's ciphertext of `name length u8`, the
+    name, and the file. Its associated data is the header without the file id,
+    the hash, the last-packet flag and the CRC: `version, 'H', size,
+    chunk size, flags (2)`, then the five fields as sent.
 - Data body: `index u16` (from 0), then the chunk: `chunk size` bytes, fewer
   only in the last chunk.
+
+Version 2 adds encryption; an unencrypted version 2 file is laid out as in
+version 1. fax refuses packets of other versions, and says so in its report.
 
 The sender plays the header, then every chunk in order, with the header again
 after every 16 chunks and once more at the end, marked last. A receiver that
 misses the first header keeps chunks with the same file id until a later
 header arrives. Packets that fail their CRC are dropped; chunks that do not fit
 the header (index or length) are dropped. When every chunk is in, the receiver
-checks the whole file's BLAKE2b-256 against the header's before saving.
+checks the BLAKE2b-256 of the bytes sent against the header's, and for an
+encrypted file then decrypts, before saving.
 
 ## Building
 
@@ -112,4 +175,4 @@ On Linux, cpal needs the ALSA development files (`libasound2-dev` or
 
 ## Licence
 
-MIT; see `LICENSE`. ggwave-rs is MIT as well.
+MIT; see `LICENSE`. ggwave-rs is MIT as well; hpqc is AGPL-3.0-only.

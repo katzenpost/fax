@@ -9,7 +9,13 @@ repository = "https://github.com/katzenpost/fax"
 
 [dependencies]
 ggwave = { git = "https://github.com/katzenpost/ggwave-rs", rev = "3f9a07a2bd5f336cc4ba3abac5a5ca1c290bc267" }
-blake2 = "0.10"
+# All cryptography (the BLAKE2b-256 file hash, the passphrase KDF and the AEAD) comes from hpqc's
+# name-selected schemes. Pinned to the head of katzenpost/hpqc#189, which adds those schemes.
+hpqc = { git = "https://github.com/katzenpost/hpqc", rev = "96b25896f261d41c5be76ac937ff843843c9022b", default-features = false, features = ["std"] }
+# The operating system's random numbers, for salts and nonces.
+getrandom = { version = "0.4", features = ["sys_rng"] }
+# Reads a passphrase from the terminal without echo.
+rpassword = "7"
 crc32fast = "1"
 clap = { version = "4", features = ["derive"] }
 ctrlc = "3"
@@ -24,6 +30,10 @@ cpal = "0.17"
 
 # The ggwave decoder runs an FFT per 1024-sample frame; keep debug builds and tests usable.
 [profile.dev.package.ggwave]
+opt-level = 3
+
+# Argon2 is very slow unoptimized.
+[profile.dev.package.argon2]
 opt-level = 3
 
 [profile.test]

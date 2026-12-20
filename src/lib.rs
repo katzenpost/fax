@@ -3,9 +3,11 @@
 //! [`wire`] is the packet format, [`transfer`] cuts a file into packets and puts it back
 //! together, [`modem`] turns packets into sound and back with ggwave, and [`audio`] reaches the
 //! speaker and microphone. [`send`] and [`receive`] tie them together, and [`reception`] keeps
-//! track of one reception and reports on it.
+//! track of one reception and reports on it. [`crypto`] holds the hash, passphrase KDF and AEAD,
+//! all from hpqc.
 
 pub mod audio;
+pub mod crypto;
 pub mod modem;
 pub mod reception;
 pub mod transfer;
@@ -17,7 +19,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use audio::{Microphone, Speaker};
 use modem::{Demodulator, Modulator};
-use reception::{End, Reception};
+use reception::{End, Reception, Unlock};
 use transfer::Event;
 use wire::Packet;
 
@@ -107,17 +109,18 @@ pub const SILENCE: Duration = Duration::from_secs(60);
 /// How often [`receive`] reports the microphone's level while nothing has been heard.
 const LEVEL_EVERY: Duration = Duration::from_secs(10);
 
-/// Listen on `mic` for one file sent in any of `modes` (any mode if empty), until it is
-/// complete, the sender's end marker comes, nothing more is heard for a while, or `stop` is
-/// set.
+/// Listen on `mic` for one file sent in any of `modes` (any mode if empty), opening an
+/// encrypted one with `unlock`, until it is complete, the sender's end marker comes, nothing
+/// more is heard for a while, or `stop` is set.
 pub fn receive(
     mic: &mut dyn Microphone,
     modes: &[modem::Mode],
+    unlock: Unlock,
     stop: &AtomicBool,
     mut on: impl FnMut(Heard) -> ControlFlow<()>,
 ) -> Result<Outcome, String> {
     let mut demod = Demodulator::new(modes, mic.rate())?;
-    let mut rx = Reception::new();
+    let mut rx = Reception::with(unlock);
     let (started, clock) = (SystemTime::now(), Instant::now());
     let (mut peak, mut level_at) = (0f32, Instant::now());
     let end = loop {

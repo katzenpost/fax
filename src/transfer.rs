@@ -2,12 +2,15 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use blake2::{Blake2b, Digest, digest::consts::U32};
-
+use crate::crypto::{self, Passphrase, Sealer};
 use crate::wire::{Header, MAX_CHUNK, MAX_NAME, Packet, Reject};
 
 /// The largest file fax sends: at audible speeds this is already more than an hour of sound.
 pub const MAX_FILE: usize = 64 * 1024;
+/// The most bytes an AEAD may add for fax to use it.
+const MAX_TAG: usize = 64;
+/// The most bytes a header may announce: the largest file, encrypted with its name.
+pub const MAX_SENT: usize = MAX_FILE + 1 + MAX_NAME + MAX_TAG;
 /// File bytes per data packet.
 pub const CHUNK: usize = MAX_CHUNK;
 /// The sender repeats the header after this many data packets, so that a receiver that missed
@@ -16,7 +19,7 @@ pub const HEADER_EVERY: usize = 16;
 
 /// BLAKE2b-256 of `data`.
 pub fn hash(data: &[u8]) -> [u8; 32] {
-    Blake2b::<U32>::digest(data).into()
+    crypto::hash(data)
 }
 
 /// A hash as hex in groups of four, easy to read aloud and compare by eye.
@@ -31,6 +34,8 @@ pub fn hash_grouped(hash: &[u8; 32]) -> String {
 pub enum OfferError {
     TooLarge(usize),
     ChunkSize(usize),
+    /// Encryption failed, or its fields do not fit a header.
+    Encryption(String),
 }
 
 impl std::fmt::Display for OfferError {
@@ -44,6 +49,7 @@ impl std::fmt::Display for OfferError {
             OfferError::ChunkSize(n) => {
                 write!(f, "chunk size {n}: it must be 1 to {MAX_CHUNK} bytes")
             }
+            OfferError::Encryption(e) => write!(f, "cannot encrypt: {e}"),
         }
     }
 }
@@ -54,29 +60,93 @@ impl std::error::Error for OfferError {}
 #[derive(Clone, Debug)]
 pub struct Offer {
     header: Header,
+    /// The bytes sent: the file, or its ciphertext.
     data: Vec<u8>,
+    /// BLAKE2b-256 of the file itself.
+    file_hash: [u8; 32],
 }
 
 impl Offer {
     /// Offer `data` under `name` (trimmed to fit the header), in chunks of `chunk_size` bytes.
     pub fn new(name: &str, data: Vec<u8>, chunk_size: usize) -> Result<Offer, OfferError> {
-        if data.len() > MAX_FILE {
-            return Err(OfferError::TooLarge(data.len()));
-        }
-        if !(1..=MAX_CHUNK).contains(&chunk_size) {
-            return Err(OfferError::ChunkSize(chunk_size));
-        }
+        check(&data, chunk_size)?;
+        let file_hash = hash(&data);
         let header = Header {
             size: data.len() as u32,
             chunk_size: chunk_size as u8,
-            hash: hash(&data),
+            hash: file_hash,
             name: truncate_utf8(name, MAX_NAME).to_string(),
+            sealed: None,
         };
-        Ok(Offer { header, data })
+        Ok(Offer {
+            header,
+            data,
+            file_hash,
+        })
+    }
+
+    /// Offer `data` under `name` like [`Offer::new`], but encrypted under `passphrase` with a
+    /// fresh salt and nonce from `sealer`. The name is encrypted along with the file.
+    pub fn encrypted(
+        name: &str,
+        data: Vec<u8>,
+        chunk_size: usize,
+        passphrase: &Passphrase,
+        sealer: &Sealer,
+    ) -> Result<Offer, OfferError> {
+        check(&data, chunk_size)?;
+        let sealed = sealer.fresh().map_err(OfferError::Encryption)?;
+        if !sealed.fits() {
+            return Err(OfferError::Encryption(format!(
+                "{} with {} and {} takes more than the {MAX_NAME} bytes a header has for it",
+                sealed.kdf, sealed.kdf_params, sealed.aead
+            )));
+        }
+        if sealer.tag_size() > MAX_TAG {
+            return Err(OfferError::Encryption(format!(
+                "{} adds more than {MAX_TAG} bytes",
+                sealed.aead
+            )));
+        }
+        let name = truncate_utf8(name, MAX_NAME);
+        let mut plain = crypto::SecretBytes::new(Vec::with_capacity(1 + name.len() + data.len()));
+        plain.push(name.len() as u8);
+        plain.extend(name.as_bytes());
+        plain.extend(&data);
+        let size = plain.len() + sealer.tag_size();
+        if size.div_ceil(chunk_size) > u16::MAX as usize + 1 {
+            return Err(OfferError::TooLarge(data.len()));
+        }
+        let mut header = Header {
+            size: size as u32,
+            chunk_size: chunk_size as u8,
+            hash: [0; 32],
+            name: String::new(),
+            sealed: Some(sealed),
+        };
+        let sent = crypto::seal(
+            passphrase,
+            header.sealed.as_ref().unwrap(),
+            &plain,
+            &header.associated_data(),
+        )
+        .map_err(OfferError::Encryption)?;
+        assert_eq!(sent.len(), size, "the AEAD adds its tag size");
+        header.hash = hash(&sent);
+        Ok(Offer {
+            header,
+            data: sent,
+            file_hash: hash(&data),
+        })
     }
 
     pub fn header(&self) -> &Header {
         &self.header
+    }
+
+    /// BLAKE2b-256 of the file itself (for an encrypted file, not what the header carries).
+    pub fn file_hash(&self) -> &[u8; 32] {
+        &self.file_hash
     }
 
     pub fn chunks(&self) -> usize {
@@ -113,6 +183,23 @@ impl Offer {
         }
         out
     }
+}
+
+fn check(data: &[u8], chunk_size: usize) -> Result<(), OfferError> {
+    if data.len() > MAX_FILE {
+        return Err(OfferError::TooLarge(data.len()));
+    }
+    if !(1..=MAX_CHUNK).contains(&chunk_size) {
+        return Err(OfferError::ChunkSize(chunk_size));
+    }
+    Ok(())
+}
+
+/// The name and the file from an encrypted file's plaintext: `name length u8, name, file`.
+pub fn unpack(plain: &[u8]) -> Option<(String, Vec<u8>)> {
+    let (&n, rest) = plain.split_first()?;
+    let (name, file) = rest.split_at_checked(n as usize)?;
+    Some((String::from_utf8_lossy(name).into_owned(), file.to_vec()))
 }
 
 fn truncate_utf8(s: &str, max: usize) -> &str {
@@ -201,7 +288,7 @@ impl Incoming {
         let mut events = Vec::new();
         match p {
             Packet::Header { header: h, last } => match &self.header {
-                None if h.size as usize > MAX_FILE => events.push(Event::OtherFile),
+                None if h.size as usize > MAX_SENT => events.push(Event::OtherFile),
                 None => {
                     let early = self.early.remove(&h.id()).unwrap_or_default();
                     self.early.clear();
@@ -325,6 +412,23 @@ pub fn sanitize_name(name: &str) -> String {
         "received.bin".into()
     } else {
         s
+    }
+}
+
+#[cfg(test)]
+impl Offer {
+    /// `data` as is under `header`, for tests that tamper with what is sent.
+    pub(crate) fn raw(header: Header, data: Vec<u8>) -> Offer {
+        Offer {
+            file_hash: header.hash,
+            header,
+            data,
+        }
+    }
+
+    /// The bytes sent.
+    pub(crate) fn sent(&self) -> &[u8] {
+        &self.data
     }
 }
 
@@ -538,5 +642,53 @@ mod tests {
             g.replace(' ', ""),
             "0e5751c026e543b2e8ab2eb06099daa1d1e5df47778f7787faab45cdf12fe3a8"
         );
+    }
+
+    #[test]
+    fn an_encrypted_offer_hides_the_name_and_round_trips() {
+        use crate::crypto::tests::{pass, sealer};
+        let data = file(1000);
+        let offer =
+            Offer::encrypted("secret.txt", data.clone(), 100, &pass("pw"), &sealer()).unwrap();
+        let h = offer.header();
+        assert_eq!(h.name, "");
+        assert!(h.sealed.is_some());
+        assert_eq!(h.size as usize, 1 + 10 + 1000 + 16);
+        assert_eq!(*offer.file_hash(), hash(&data));
+        assert_eq!(h.hash, hash(offer.sent()));
+        assert!(!offer.sent().windows(6).any(|w| w == b"secret"));
+        // The receiver gets the ciphertext back intact; opening it is the reception's job.
+        let ev = run(&mut Incoming::new(), &offer.schedule());
+        assert_eq!(completed(&ev).map(|d| &d[..]), Some(offer.sent()));
+        let again = Offer::encrypted("secret.txt", data, 100, &pass("pw"), &sealer()).unwrap();
+        assert_ne!(
+            again.sent(),
+            offer.sent(),
+            "a fresh salt and nonce every time"
+        );
+        assert_eq!(
+            unpack(&[3, b'a', b'b', b'c', 9]),
+            Some(("abc".into(), vec![9]))
+        );
+        assert_eq!(unpack(&[4, b'a']), None);
+        assert_eq!(unpack(&[]), None);
+    }
+
+    #[test]
+    fn the_largest_file_fits_encrypted() {
+        use crate::crypto::tests::{pass, sealer};
+        let o = Offer::encrypted(
+            &"n".repeat(500),
+            vec![0; MAX_FILE],
+            CHUNK,
+            &pass("p"),
+            &sealer(),
+        )
+        .unwrap();
+        assert!(o.header().size as usize <= MAX_SENT);
+        assert!(matches!(
+            Offer::encrypted("x", vec![0; MAX_FILE + 1], CHUNK, &pass("p"), &sealer()),
+            Err(OfferError::TooLarge(_))
+        ));
     }
 }
