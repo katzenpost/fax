@@ -1,0 +1,30 @@
+[package]
+name = "fax"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT"
+description = "Send or receive a small file over a speaker and a microphone, with ggwave"
+repository = "https://github.com/katzenpost/fax"
+
+[dependencies]
+ggwave = { git = "https://github.com/katzenpost/ggwave-rs", rev = "3f9a07a2bd5f336cc4ba3abac5a5ca1c290bc267" }
+blake2 = "0.10"
+crc32fast = "1"
+clap = { version = "4", features = ["derive"] }
+ctrlc = "3"
+
+# FreeBSD (and HardenedBSD, DragonFly): OSS through /dev/dsp directly.
+[target.'cfg(any(target_os = "freebsd", target_os = "dragonfly"))'.dependencies]
+libc = "0.2"
+
+# Everywhere else: cpal (ALSA on Linux, CoreAudio on macOS, WASAPI on Windows).
+[target.'cfg(not(any(target_os = "freebsd", target_os = "dragonfly")))'.dependencies]
+cpal = "0.17"
+
+# The ggwave decoder runs an FFT per 1024-sample frame; keep debug builds and tests usable.
+[profile.dev.package.ggwave]
+opt-level = 3
+
+[profile.test]
+opt-level = 2
