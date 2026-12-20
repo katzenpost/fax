@@ -97,16 +97,12 @@ impl Secret {
         if !self.passphrase {
             return Ok(None);
         }
-        let ask = |prompt: &str| {
+        Passphrase::prompt(confirm, |prompt| {
             rpassword::prompt_password(prompt)
                 .map(|p| SecretBytes::new(p.into_bytes()))
                 .map_err(|e| format!("reading the passphrase from the terminal: {e}"))
-        };
-        let p = ask("fax: passphrase: ")?;
-        if confirm && ask("fax: the passphrase again: ")? != p {
-            return Err("the passphrases differ".into());
-        }
-        Passphrase::new(p.to_vec()).map(Some)
+        })
+        .map(Some)
     }
 }
 

@@ -209,7 +209,7 @@ fn encrypted_round_trip_with_the_default_schemes() {
     let wrong = Passphrase::new(b"incorrect horse".to_vec()).unwrap();
     let o = hear_with(s.clone(), RATE, &[], unlock(wrong));
     let r = o.reception.report(&o.end, o.started, o.listened);
-    assert!(r.contains("decryption failed"), "{r}");
+    assert!(r.starts_with("decryption failed:"), "{r}");
 
     let o = hear(s, RATE, &[]);
     assert_eq!(o.end, End::Locked);

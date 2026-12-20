@@ -62,7 +62,9 @@ fax recv --passphrase
 
 `--passphrase-file FILE` reads the passphrase from FILE, less one trailing
 newline. `--passphrase` reads it from the terminal without echo; fax asks for a
-passphrase only when given that flag.
+passphrase only when given that flag. `send` asks twice (`Passphrase:`,
+`Repeat passphrase:`) and, if the two differ, exits non-zero before playing
+anything. `recv` asks once: the passphrase either opens the file or fails to.
 
 The sender draws a random salt and stretches the passphrase into a key with
 Argon2id, then seals the whole file, with its name, with XChaCha20-Poly1305
@@ -90,7 +92,12 @@ the name it decrypts.
 A receiver with a passphrase accepts only an encrypted file, and one without a
 passphrase refuses an encrypted file as soon as its header arrives. A wrong
 passphrase, or a file or header altered on the way, fails decryption: `recv`
-saves nothing, exits non-zero, and says so in its report.
+saves nothing, exits non-zero, and says so in its report. The report's first
+line tells the kinds of failure apart: `decryption failed:` when every chunk
+arrived intact but the file would not open, `reception failed:` when the file
+did not arrive whole (a missed header, missing or damaged chunks, a hash
+mismatch), and `refused:` for a passphrase given or missing against the
+sender's choice.
 
 Every cryptographic primitive (the BLAKE2b-256 hash, the KDF and the AEAD)
 comes from [hpqc](https://github.com/katzenpost/hpqc)'s scheme registries,

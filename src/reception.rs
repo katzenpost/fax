@@ -216,13 +216,19 @@ impl Reception {
                                   to accept it, receive without a passphrase"
                 .into(),
             End::Unopened(OpenError::Failed) => {
-                "every chunk arrived intact, but decryption failed: the passphrase is wrong, \
-                 or the file or its header was altered"
+                "every chunk arrived intact, so reception worked, but the AEAD refused to open \
+                 the file: the passphrase is wrong, or the file or its header was altered"
                     .into()
             }
             End::Unopened(e) => format!("the file cannot be decrypted here: {e}"),
         };
-        let _ = writeln!(r, "reception failed: {why}; nothing saved");
+        // Decryption failing is not a reception problem: say which kind of failure this is.
+        let kind = match end {
+            End::Unopened(_) => "decryption failed",
+            End::Locked | End::NotEncrypted => "refused",
+            _ => "reception failed",
+        };
+        let _ = writeln!(r, "{kind}: {why}; nothing saved");
 
         match self.header() {
             Some(h) => {
@@ -496,7 +502,7 @@ mod tests {
         assert_eq!(end, End::EndMarker);
         let r = report(&rx, &end);
         assert!(
-            r.contains("the sender finished, but not every chunk arrived"),
+            r.starts_with("reception failed: the sender finished, but not every chunk arrived"),
             "{r}"
         );
         assert!(
@@ -637,7 +643,8 @@ mod tests {
             assert_eq!(rx.file_name(), None);
             let r = report(&rx, &end);
             assert!(
-                r.contains("decryption failed: the passphrase is wrong"),
+                r.starts_with("decryption failed: every chunk arrived intact, so reception worked")
+                    && r.contains("the passphrase is wrong"),
                 "{r}"
             );
             assert!(r.contains("nothing saved"), "{r}");

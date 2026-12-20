@@ -46,6 +46,19 @@ impl Passphrase {
         Ok(p)
     }
 
+    /// A passphrase typed in answer to `ask(prompt)`: once, or when `confirm` (sending) twice,
+    /// failing if the two differ.
+    pub fn prompt(
+        confirm: bool,
+        mut ask: impl FnMut(&str) -> Result<SecretBytes, String>,
+    ) -> Result<Passphrase, String> {
+        let p = ask("Passphrase: ")?;
+        if confirm && ask("Repeat passphrase: ")? != p {
+            return Err("the passphrases do not match; nothing was sent".into());
+        }
+        Passphrase::new(p.to_vec())
+    }
+
     /// The contents of `path`, without one trailing line ending.
     pub fn from_file(path: &Path) -> Result<Passphrase, String> {
         let mut b =
@@ -359,6 +372,35 @@ pub(crate) mod tests {
             check(&real, 32 << 20),
             Err(OpenError::TooCostly { .. })
         ));
+    }
+
+    #[test]
+    fn prompting_asks_twice_to_send_and_once_to_receive() {
+        let answers = |a: &'static [&'static str]| {
+            let mut asked = Vec::new();
+            let mut it = a.iter();
+            let r = Passphrase::prompt(a.len() == 2, |q| {
+                asked.push(q.to_string());
+                Ok(SecretBytes::new(it.next().unwrap().as_bytes().to_vec()))
+            });
+            (r, asked)
+        };
+        let (r, asked) = answers(&["pw", "pw"]);
+        assert_eq!(&r.unwrap().0[..], b"pw");
+        assert_eq!(asked, ["Passphrase: ", "Repeat passphrase: "]);
+        let (r, _) = answers(&["pw", "pW"]);
+        assert_eq!(
+            r.unwrap_err(),
+            "the passphrases do not match; nothing was sent"
+        );
+        let (r, asked) = answers(&["pw"]);
+        assert!(r.is_ok());
+        assert_eq!(asked, ["Passphrase: "]);
+        assert!(Passphrase::prompt(false, |_| Ok(SecretBytes::new(vec![]))).is_err());
+        assert_eq!(
+            Passphrase::prompt(true, |_| Err("no terminal".into())).unwrap_err(),
+            "no terminal"
+        );
     }
 
     #[test]
