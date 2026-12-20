@@ -3,7 +3,8 @@
 use std::fmt::Write as _;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::transfer::{Event, Incoming, format_chunks, hash_grouped};
+use crate::crypto::{self, DEFAULT_MAX_KDF_MEMORY, OpenError, Passphrase};
+use crate::transfer::{self, Event, Incoming, format_chunks, hash_grouped};
 use crate::wire::{Header, Reject};
 
 /// How a reception ended.
@@ -21,12 +22,42 @@ pub enum End {
     Stopped,
     /// The microphone failed.
     AudioError(String),
+    /// The file is encrypted, and no passphrase was given.
+    Locked,
+    /// A passphrase was given, but the file was sent unencrypted.
+    NotEncrypted,
+    /// The file is encrypted but could not be opened.
+    Unopened(OpenError),
+}
+
+/// What a receiver opens encrypted files with.
+#[derive(Debug)]
+pub struct Unlock {
+    /// The passphrase; with one, only an encrypted file is accepted.
+    pub passphrase: Option<Passphrase>,
+    /// The most memory the sender's KDF parameters may ask for, in bytes.
+    pub max_kdf_memory: u64,
+}
+
+impl Default for Unlock {
+    fn default() -> Unlock {
+        Unlock {
+            passphrase: None,
+            max_kdf_memory: DEFAULT_MAX_KDF_MEMORY,
+        }
+    }
 }
 
 /// Everything noticed during one reception. Times are seconds since listening began.
 #[derive(Debug, Default)]
 pub struct Reception {
     incoming: Incoming,
+    unlock: Unlock,
+    /// An encrypted file's name, once decrypted.
+    opened_name: Option<String>,
+    /// Whether a key was derived and the AEAD tried: only once every chunk arrived and the bytes
+    /// matched the header's hash.
+    decryption_attempted: bool,
     /// Packets that failed their checksum, with the chunk number they seemed to carry.
     damaged: Vec<Option<usize>>,
     /// Packets that were whole but not valid fax packets (other version, malformed).
@@ -48,8 +79,75 @@ impl Reception {
         Reception::default()
     }
 
+    /// A reception that opens encrypted files with `unlock`.
+    pub fn with(unlock: Unlock) -> Reception {
+        Reception {
+            unlock,
+            ..Reception::default()
+        }
+    }
+
     pub fn header(&self) -> Option<&Header> {
         self.incoming.header()
+    }
+
+    /// The file's name: the header's, or for an encrypted file the one inside it, once opened.
+    pub fn file_name(&self) -> Option<&str> {
+        match self.header()? {
+            h if h.sealed.is_none() => Some(&h.name),
+            _ => self.opened_name.as_deref(),
+        }
+    }
+
+    /// What a header of an encrypted file (or of a plain one) ends, before any chunk: no
+    /// passphrase for an encrypted file, a passphrase for a plain one, or encryption fields that
+    /// cannot be opened here.
+    fn check_header(&self, h: &Header) -> Option<End> {
+        match (&h.sealed, &self.unlock.passphrase) {
+            (Some(_), None) => Some(End::Locked),
+            (None, Some(_)) => Some(End::NotEncrypted),
+            (Some(s), Some(_)) => crypto::check(s, self.unlock.max_kdf_memory)
+                .err()
+                .map(End::Unopened),
+            (None, None) => None,
+        }
+    }
+
+    /// Whether the key was derived and decryption tried.
+    pub fn decryption_attempted(&self) -> bool {
+        self.decryption_attempted
+    }
+
+    /// The end that `sent` makes, once every chunk has arrived and passed its CRC and the whole
+    /// matches the header's hash (checked by [`Incoming`] before it reports the file complete).
+    /// Only now, for an encrypted file, is the key derived and the AEAD tried.
+    fn complete(&mut self, sent: &[u8]) -> End {
+        let h = self.header().expect("a complete file has a header");
+        if let Some(end) = self.check_header(h) {
+            return end;
+        }
+        let (Some(sealed), Some(pass)) = (&h.sealed, &self.unlock.passphrase) else {
+            return End::Complete(sent.to_vec());
+        };
+        let opened = crypto::open(
+            pass,
+            sealed,
+            sent,
+            &h.associated_data(),
+            self.unlock.max_kdf_memory,
+        );
+        self.decryption_attempted = true;
+        match opened.map(|plain| transfer::unpack(&plain)) {
+            Ok(Some((name, file))) => {
+                self.opened_name = Some(name);
+                End::Complete(file)
+            }
+            // Authentic, but not as fax packs it: only a broken sender does that.
+            Ok(None) => End::Unopened(OpenError::BadFields(
+                "the decrypted file is malformed".into(),
+            )),
+            Err(e) => End::Unopened(e),
+        }
     }
 
     /// Something was heard at `t`: a packet, or a transmission that would not decode.
@@ -95,10 +193,14 @@ impl Reception {
                 Event::BadChunk { index } => self.misfit.push(*index),
                 Event::OtherFile => self.other_file += 1,
                 Event::Duplicate { .. } => self.duplicates += 1,
-                Event::Complete(data) => end = Some(End::Complete(data.clone())),
+                Event::Complete(data) => end = Some(self.complete(data)),
                 Event::HashMismatch { got, .. } => end = Some(End::HashMismatch { got: *got }),
                 Event::Incomplete { .. } => end = Some(End::EndMarker),
-                Event::Header(_) | Event::Chunk { .. } | Event::Early { .. } => {}
+                Event::Header(h) => end = self.check_header(h),
+                Event::Chunk { .. } | Event::Early { .. } => {}
+            }
+            if end.is_some() {
+                break;
             }
         }
         (events, end)
@@ -111,27 +213,65 @@ impl Reception {
         let at = |secs: f64| clock(started + Duration::from_secs_f64(secs.max(0.0)));
         let why = match end {
             End::Complete(_) => "received".to_string(),
-            End::HashMismatch { .. } => {
-                "every chunk arrived, but the file does not match its hash".into()
-            }
+            End::HashMismatch { .. } => "every chunk arrived and passed its checksum, but the \
+                                         bytes received do not match the header's hash"
+                .into(),
             End::EndMarker => "the sender finished, but not every chunk arrived".into(),
             End::Silence(d) => format!("nothing more was heard for {} s", d.as_secs()),
             End::Stopped => "stopped (Ctrl-C)".into(),
             End::AudioError(e) => format!("the microphone failed: {e}"),
+            End::Locked => "the file is encrypted, and no passphrase was given \
+                            (--passphrase-file FILE or --passphrase)"
+                .into(),
+            End::NotEncrypted => "a passphrase was given, but the file was sent unencrypted; \
+                                  to accept it, receive without a passphrase"
+                .into(),
+            End::Unopened(OpenError::Failed) => {
+                "every chunk arrived intact and matched the header's hash, so reception worked, \
+                 but the AEAD refused to open the file: the passphrase is wrong, or the file or \
+                 its header was altered"
+                    .into()
+            }
+            End::Unopened(e) if self.decryption_attempted => e.to_string(),
+            End::Unopened(e) => format!("the file cannot be decrypted here: {e}"),
         };
-        let _ = writeln!(r, "reception failed: {why}; nothing saved");
+        // The checks run in order, and the first that fails is the only one reported: reception
+        // (the header and every chunk, each passing its CRC), then the integrity of the whole
+        // (the header's hash of the bytes sent), and only then decryption.
+        let kind = match end {
+            End::Unopened(_) if self.decryption_attempted => "decryption failed",
+            End::Unopened(_) | End::Locked | End::NotEncrypted => "refused",
+            End::HashMismatch { .. } => "transmission corrupted",
+            _ => "reception failed",
+        };
+        let _ = writeln!(r, "{kind}: {why}; nothing saved");
 
         match self.header() {
             Some(h) => {
+                let what = match &h.sealed {
+                    Some(_) => "encrypted (name hidden)".to_string(),
+                    None => format!("{:?}", h.name),
+                };
                 let _ = writeln!(
                     r,
-                    "  header:       received: {:?}, {} bytes, {} chunks of {} bytes",
-                    h.name,
+                    "  header:       received: {what}, {} bytes, {} chunks of {} bytes",
                     h.size,
                     h.chunks(),
                     h.chunk_size
                 );
-                let _ = writeln!(r, "  hash:         {} (expected)", hash_grouped(&h.hash));
+                if let Some(s) = &h.sealed {
+                    let _ = writeln!(r, "  encryption:   {} {}, {}", s.kdf, s.kdf_params, s.aead);
+                }
+                let of = if h.sealed.is_some() {
+                    ", of the ciphertext"
+                } else {
+                    ""
+                };
+                let _ = writeln!(
+                    r,
+                    "  hash:         {} (expected{of})",
+                    hash_grouped(&h.hash)
+                );
             }
             None => {
                 let _ = writeln!(
@@ -244,6 +384,26 @@ impl Reception {
         }
         if let End::AudioError(e) = end {
             let _ = writeln!(r, "  audio error:  {e}");
+        }
+        let advice = match end {
+            End::Locked | End::NotEncrypted => {
+                "agree with the sender whether to encrypt, then run fax recv and fax send again"
+            }
+            End::Unopened(OpenError::Failed) => {
+                "check that both ends use the same passphrase (a passphrase file's one trailing \
+                 newline is ignored), then run fax recv and fax send again; if it keeps failing, \
+                 someone may be altering the transmission"
+            }
+            End::Unopened(OpenError::TooCostly { .. }) => {
+                "raise --max-kdf-memory if this machine has the memory, or have the sender use \
+                 the default --kdf-profile"
+            }
+            End::Unopened(_) => "have the sender use the default --kdf and --aead",
+            _ => "",
+        };
+        if !advice.is_empty() {
+            let _ = write!(r, "advice: {advice}");
+            return r;
         }
         let _ = write!(
             r,
@@ -358,7 +518,7 @@ mod tests {
         assert_eq!(end, End::EndMarker);
         let r = report(&rx, &end);
         assert!(
-            r.contains("the sender finished, but not every chunk arrived"),
+            r.starts_with("reception failed: the sender finished, but not every chunk arrived"),
             "{r}"
         );
         assert!(
@@ -465,5 +625,203 @@ mod tests {
                 && r.contains("no packet was heard"),
             "{r}"
         );
+    }
+
+    mod encrypted {
+        use super::*;
+        use crate::crypto::tests::{pass, sealer};
+        use crate::wire::Header;
+
+        fn unlock(p: &str) -> Unlock {
+            Unlock {
+                passphrase: Some(pass(p)),
+                ..Unlock::default()
+            }
+        }
+
+        fn offer(d: &[u8]) -> Offer {
+            Offer::encrypted("plans.txt", d.to_vec(), 100, &pass("right"), &sealer()).unwrap()
+        }
+
+        #[test]
+        fn round_trip() {
+            let d = data(1000);
+            let mut rx = Reception::with(unlock("right"));
+            assert_eq!(feed(&mut rx, &offer(&d).schedule()), Some(End::Complete(d)));
+            assert_eq!(rx.file_name(), Some("plans.txt"));
+        }
+
+        #[test]
+        fn a_wrong_passphrase_fails_and_says_so() {
+            let mut rx = Reception::with(unlock("wrong"));
+            let end = feed(&mut rx, &offer(&data(300)).schedule()).unwrap();
+            assert_eq!(end, End::Unopened(OpenError::Failed));
+            assert!(rx.decryption_attempted());
+            assert_eq!(rx.file_name(), None);
+            let r = report(&rx, &end);
+            assert!(
+                r.starts_with(
+                    "decryption failed: every chunk arrived intact and matched the header's hash"
+                ) && r.contains("the passphrase is wrong"),
+                "{r}"
+            );
+            assert!(r.contains("nothing saved"), "{r}");
+            assert!(r.contains("encrypted (name hidden), 326 bytes"), "{r}");
+            assert!(
+                r.contains("encryption:   Argon2id m=64,t=1,p=1, XChaCha20-Poly1305"),
+                "{r}"
+            );
+            assert!(r.contains("same passphrase"), "{r}");
+        }
+
+        /// `offer`'s file sent again with `sent` changed by `f` and `header` by `g`, its hash
+        /// (so its file id) recomputed, as someone altering the transmission would.
+        fn altered(o: &Offer, f: impl Fn(&mut Vec<u8>), g: impl Fn(&mut Header)) -> Offer {
+            let mut sent = o.sent().to_vec();
+            f(&mut sent);
+            let mut h = o.header().clone();
+            g(&mut h);
+            h.hash = transfer::hash(&sent);
+            Offer::raw(h, sent)
+        }
+
+        #[test]
+        fn tampering_fails() {
+            let o = offer(&data(300));
+            let cases: [(&str, Offer); 4] = [
+                ("ciphertext", altered(&o, |s| s[50] ^= 1, |_| {})),
+                ("tag", altered(&o, |s| *s.last_mut().unwrap() ^= 1, |_| {})),
+                (
+                    "nonce",
+                    altered(&o, |_| {}, |h| h.sealed.as_mut().unwrap().nonce[0] ^= 1),
+                ),
+                ("chunk size", altered(&o, |_| {}, |h| h.chunk_size = 99)),
+            ];
+            for (what, o) in cases {
+                let mut rx = Reception::with(unlock("right"));
+                assert_eq!(
+                    feed(&mut rx, &o.schedule()),
+                    Some(End::Unopened(OpenError::Failed)),
+                    "{what}"
+                );
+            }
+            let o = altered(
+                &o,
+                |_| {},
+                |h| h.sealed.as_mut().unwrap().kdf_params = "m=64,t=2,p=1".into(),
+            );
+            let mut rx = Reception::with(unlock("right"));
+            assert_eq!(
+                feed(&mut rx, &o.schedule()),
+                Some(End::Unopened(OpenError::Failed)),
+                "KDF parameters"
+            );
+        }
+
+        /// Asserts that `rx` ended in a failure of reception or integrity, reported as
+        /// `kind`, without deriving a key or mentioning decryption.
+        fn not_decrypted(rx: &Reception, end: &End, kind: &str) -> String {
+            assert!(!rx.decryption_attempted(), "{end:?}");
+            let r = report(rx, end);
+            assert!(r.starts_with(kind), "{r}");
+            assert!(!r.contains("decrypt") && !r.contains("passphrase"), "{r}");
+            r
+        }
+
+        #[test]
+        fn a_missing_chunk_is_a_reception_failure_not_a_decryption_one() {
+            let sched: Vec<Packet> = offer(&data(300))
+                .schedule()
+                .into_iter()
+                .filter(|p| !matches!(p, Packet::Data { index: 1, .. }))
+                .collect();
+            let mut rx = Reception::with(unlock("right"));
+            let end = feed(&mut rx, &sched).unwrap();
+            assert_eq!(end, End::EndMarker);
+            let r = not_decrypted(&rx, &end, "reception failed: the sender finished");
+            assert!(r.contains("missing:      1 chunks: 2"), "{r}");
+            assert!(r.contains("bytes:        100-199 missing"), "{r}");
+        }
+
+        #[test]
+        fn a_damaged_chunk_is_a_reception_failure_not_a_decryption_one() {
+            let o = offer(&data(300));
+            let mut sched: Vec<Vec<u8>> = o.schedule().iter().map(Packet::encode).collect();
+            sched[2][20] ^= 0x55; // chunk 2's data: its CRC fails
+            let mut rx = Reception::with(unlock("right"));
+            let end = sched
+                .iter()
+                .enumerate()
+                .find_map(|(n, p)| rx.accept(p, n as f64).1)
+                .unwrap();
+            assert_eq!(end, End::EndMarker);
+            let r = not_decrypted(&rx, &end, "reception failed:");
+            assert!(
+                r.contains("failed their checksum (seemed to be chunks: 2)"),
+                "{r}"
+            );
+            assert!(r.contains("missing:      1 chunks: 2"), "{r}");
+        }
+
+        #[test]
+        fn a_ciphertext_hash_mismatch_is_corruption_not_a_decryption_failure() {
+            let o = offer(&data(300));
+            // The header's hash keeps the file id (its first 4 bytes) but not the rest.
+            let mut h = o.header().clone();
+            h.hash[31] ^= 1;
+            let o = Offer::raw(h, o.sent().to_vec());
+            let mut rx = Reception::with(unlock("right"));
+            let end = feed(&mut rx, &o.schedule()).unwrap();
+            assert!(matches!(end, End::HashMismatch { .. }), "{end:?}");
+            let r = not_decrypted(&rx, &end, "transmission corrupted: every chunk arrived");
+            assert!(r.contains("do not match the header's hash"), "{r}");
+        }
+
+        #[test]
+        fn no_passphrase_ends_at_the_header() {
+            let mut rx = Reception::new();
+            let sched = offer(&data(300)).schedule();
+            let (_, end) = rx.accept(&sched[0].encode(), 0.0);
+            assert_eq!(end, Some(End::Locked));
+            let r = report(&rx, &End::Locked);
+            assert!(
+                r.contains("the file is encrypted, and no passphrase was given"),
+                "{r}"
+            );
+        }
+
+        #[test]
+        fn a_passphrase_refuses_a_plain_file() {
+            let plain = Offer::new("p", data(300), 100).unwrap();
+            let mut rx = Reception::with(unlock("right"));
+            assert_eq!(feed(&mut rx, &plain.schedule()), Some(End::NotEncrypted));
+            let r = report(&rx, &End::NotEncrypted);
+            assert!(r.contains("sent unencrypted"), "{r}");
+        }
+
+        #[test]
+        fn costly_kdf_parameters_end_at_the_header() {
+            let o = altered(
+                &offer(&data(300)),
+                |_| {},
+                |h| h.sealed.as_mut().unwrap().kdf_params = "m=4194304,t=1,p=1".into(),
+            );
+            let mut rx = Reception::with(unlock("right"));
+            let (_, end) = rx.accept(&o.schedule()[0].encode(), 0.0);
+            let end = end.unwrap();
+            assert_eq!(
+                end,
+                End::Unopened(OpenError::TooCostly {
+                    needs: 4 << 30,
+                    limit: 2 << 30
+                })
+            );
+            let r = report(&rx, &end);
+            assert!(
+                r.contains("needs 4096 MiB of memory, more than the limit of 2048 MiB"),
+                "{r}"
+            );
+            assert!(r.contains("--max-kdf-memory"), "{r}");
+        }
     }
 }

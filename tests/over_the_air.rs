@@ -5,7 +5,7 @@ use std::sync::atomic::AtomicBool;
 
 use fax::audio::{Microphone, Speaker};
 use fax::modem::{Mode, Modulator};
-use fax::reception::End;
+use fax::reception::{End, Unlock};
 use fax::transfer::Offer;
 use fax::wire::Packet;
 use fax::{Outcome, receive, send};
@@ -71,8 +71,12 @@ fn sound(offer: &Offer, mode: Mode, rate: u32, mut keep: impl FnMut(&Packet) -> 
 }
 
 fn hear(sound: Vec<f32>, rate: u32, modes: &[Mode]) -> Outcome {
+    hear_with(sound, rate, modes, Unlock::default())
+}
+
+fn hear_with(sound: Vec<f32>, rate: u32, modes: &[Mode], unlock: Unlock) -> Outcome {
     let mut mic = Playback { sound, at: 0, rate };
-    receive(&mut mic, modes, &AtomicBool::new(false), |_| {
+    receive(&mut mic, modes, unlock, &AtomicBool::new(false), |_| {
         std::ops::ControlFlow::Continue(())
     })
     .unwrap()
@@ -184,4 +188,29 @@ fn silence_is_not_a_file() {
         r.contains("header:       MISSED") && r.contains("no packet was heard"),
         "{r}"
     );
+}
+
+#[test]
+fn encrypted_round_trip_with_the_default_schemes() {
+    use fax::crypto::{DEFAULT_AEAD, DEFAULT_KDF, DEFAULT_KDF_PROFILE, Passphrase, Sealer};
+    let pass = || Passphrase::new(b"correct horse battery staple".to_vec()).unwrap();
+    let sealer = Sealer::new(DEFAULT_KDF, DEFAULT_KDF_PROFILE, DEFAULT_AEAD).unwrap();
+    let data = file(300);
+    let offer = Offer::encrypted("key.pub", data.clone(), 128, &pass(), &sealer).unwrap();
+    let s = sound(&offer, Mode::Fastest, RATE, |_| true);
+    let unlock = |p| Unlock {
+        passphrase: Some(p),
+        ..Unlock::default()
+    };
+    let o = hear_with(s.clone(), RATE, &[], unlock(pass()));
+    assert_eq!(o.end, End::Complete(data));
+    assert_eq!(o.reception.file_name(), Some("key.pub"));
+
+    let wrong = Passphrase::new(b"incorrect horse".to_vec()).unwrap();
+    let o = hear_with(s.clone(), RATE, &[], unlock(wrong));
+    let r = o.reception.report(&o.end, o.started, o.listened);
+    assert!(r.starts_with("decryption failed:"), "{r}");
+
+    let o = hear(s, RATE, &[]);
+    assert_eq!(o.end, End::Locked);
 }

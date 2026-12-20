@@ -1,115 +1,154 @@
 # fax
 
-Send or receive a small file over a speaker and a microphone, with
-[ggwave](https://github.com/katzenpost/ggwave-rs).
+Send a small file from one computer to another as sound.
 
-fax is for moving one small file (a public key, a config file, a few lines of
-text) onto a machine you have no other way into yet: an air-gapped system, or
-one you have no secure channel to. One machine plays the file as sound, the
-other listens. It is one way only: one process sends or receives, never both,
-with no acknowledgements and no back channel.
+![License: MIT](https://img.shields.io/badge/license-MIT-blue)
+![Version 0.1.0](https://img.shields.io/badge/version-0.1.0-orange)
+![Platforms: FreeBSD, Linux, macOS, Windows](https://img.shields.io/badge/platforms-FreeBSD%20%7C%20Linux%20%7C%20macOS%20%7C%20Windows-lightgrey)
 
-**There is no encryption.** Anyone in earshot can record and decode the file.
-What fax does give you is a check that the file arrived intact: both ends print
-the file's BLAKE2b-256 hash in groups of four. Compare them by eye, or read
-them aloud, before you trust the file.
+## What it is
+
+fax plays a file through one computer's speaker and decodes it from another's
+microphone. Use it to move a public key or a short config file onto a machine
+with no network or USB you trust, such as an air-gapped one. It is one way:
+no replies, no resends. An optional shared passphrase encrypts the file.
+
+## Quick start
+
+Build (Rust 1.89 or later):
+
+```bash
+git clone https://github.com/katzenpost/fax
+cd fax
+cargo build --release
+```
+
+On the receiving machine, start listening first:
+
+```bash
+./target/release/fax recv
+```
+
+On the sending machine:
+
+```bash
+./target/release/fax send key.pub
+```
+
+Both ends print the file's BLAKE2b-256 hash. Read it aloud and compare.
 
 ## Usage
 
-```sh
-fax send report.txt           # play report.txt
-fax send - --name key.pub     # play stdin, sent under the name key.pub
-fax recv                      # receive one file, saved under the sender's name here
-fax recv saved.txt            # receive one file, saved as saved.txt
-fax recv - > out.bin          # receive one file to stdout
+### Send and receive
+
+```bash
+fax send report.txt              # play a file
+fax send - --name key.pub < k    # play stdin, under the name key.pub
+fax recv                         # save under the sender's name, here
+fax recv saved.txt               # save as saved.txt
+fax recv - > out.bin             # write to stdout
 ```
 
-Start `fax recv` first, then `fax send` on the other machine. The sender plays
-a short lock-on tone, then the file, showing one progress line and the hash at
-the end. The receiver shows the file's name and size when its header arrives,
-one progress line, and at the end the verified hash, then exits.
+fax never overwrites a file unless given `--force`. It strips directories and
+unsafe characters from the sender's name.
 
-- `--mode` (both ends): `normal`, `fast` (the default for `send`), `fastest`,
-  `ultrasound-normal`, `ultrasound-fast`, `ultrasound-fastest`, `dt-normal`,
-  `dt-fast`, `dt-fastest`. `recv` listens for every mode unless given one.
-- `--force` (`recv`): overwrite an existing file. Without it fax never
-  overwrites anything.
+### Encrypt with a passphrase
 
-The received name is only a suggestion: fax strips directories, control and
-shell-awkward characters and leading dots from it before saving.
+Use the same passphrase on both ends:
 
-If anything is missing or damaged, `recv` saves nothing, exits non-zero, and
-prints a report: whether the header arrived (name, size, chunk count, expected
-hash), how many chunks arrived, the missing chunk numbers and the byte ranges
-they cover, packets that failed their checksum, both hashes if the whole file
-did not match, when listening started and stopped and the longest silence, any
-microphone error, and what to try next. Then run `fax send` again.
-
-`recv` ends when the file is complete, when the sender's last packet arrives,
-after 60 seconds with nothing heard once a transmission has begun, or on
-Ctrl-C.
-
-## Speed
-
-ggwave carries at most 140 bytes per transmission. fax files are at most
-64 KiB. Measured from the sound fax makes (headers, error correction and gaps
-included):
-
-| mode                       | file bytes/s | 1 KiB  | 64 KiB    |
-|----------------------------|--------------|--------|-----------|
-| `normal`, `ultrasound-normal`   | ~9      | ~2 min | ~2 h      |
-| `fast`, `ultrasound-fast`       | ~13     | ~1.5 min | ~85 min |
-| `fastest`, `ultrasound-fastest` | ~23     | ~50 s  | ~47 min   |
-| `dt-fastest`                    | ~9      | ~2 min | ~2 h      |
-| `dt-fast`, `dt-normal`          | 3-5     | 4-6 min | 4-6 h    |
-
-Slower modes survive noise and distance better. Ultrasound modes (15 kHz and
-up) need a speaker and microphone that reach that high; many laptops' do not.
-
-## Audio
-
-On FreeBSD (and HardenedBSD, DragonFly) fax uses OSS directly through
-`/dev/dsp`, or the device named by `FAX_DSP`. Elsewhere it uses
-[cpal](https://github.com/RustAudio/cpal): ALSA on Linux, CoreAudio on macOS,
-WASAPI on Windows. It plays and records 16-bit mono at 48 kHz where the device
-allows, and whatever rate the device offers otherwise.
-
-## Wire format (version 1)
-
-Each ggwave transmission carries one packet of at most 140 bytes. Integers are
-big-endian.
-
-```text
-version  u8       1
-kind     u8       'H' header, 'D' data
-file id  [u8; 4]  the first 4 bytes of the file's BLAKE2b-256
-body     ...
-crc      u32      CRC-32 (IEEE) of every byte before it
+```bash
+fax recv --passphrase-file pass.txt
+fax send report.txt --passphrase-file pass.txt
 ```
 
-- Header body: `size u32`, `chunk size u8` (128), `flags u8`, the whole
-  BLAKE2b-256 (`[u8; 32]`), then the file name in UTF-8 (at most 92 bytes).
-  Flag bit 0 marks the sender's last packet; other bits are zero.
-- Data body: `index u16` (from 0), then the chunk: `chunk size` bytes, fewer
-  only in the last chunk.
+Or type it, without echo:
 
-The sender plays the header, then every chunk in order, with the header again
-after every 16 chunks and once more at the end, marked last. A receiver that
-misses the first header keeps chunks with the same file id until a later
-header arrives. Packets that fail their CRC are dropped; chunks that do not fit
-the header (index or length) are dropped. When every chunk is in, the receiver
-checks the whole file's BLAKE2b-256 against the header's before saving.
-
-## Building
-
-```sh
-cargo build --release   # target/release/fax
-cargo test              # round trips through ggwave in memory; no sound devices
+```bash
+fax recv --passphrase         # asks once
+fax send report.txt --passphrase   # asks twice; stops if they differ
 ```
 
-On Linux, cpal needs the ALSA development files (`libasound2-dev` or
-`alsa-lib-devel`).
+### Options
 
-## Licence
+| flag | where | meaning |
+|------|-------|---------|
+| `--mode M` | both | `normal`, `fast` (send default), `fastest`, `ultrasound-*`, `dt-*`; recv hears all by default |
+| `--passphrase-file F` | both | passphrase from file F, one trailing newline dropped |
+| `--passphrase` | both | type the passphrase at the terminal |
+| `--kdf-profile P` | send | `rfc9106-low-memory` (64 MiB, default) or `rfc9106` (2 GiB) |
+| `--kdf`, `--aead` | send | other hpqc schemes by name (defaults `Argon2id`, `XChaCha20-Poly1305`) |
+| `--max-kdf-memory MIB` | recv | refuse KDF settings needing more (default 2048) |
+| `--force` | recv | overwrite an existing file |
 
-MIT; see `LICENSE`. ggwave-rs is MIT as well.
+### When a transfer fails
+
+`recv` saves nothing, exits non-zero and prints a report. Its first line names
+the first check that failed:
+
+| first line | meaning |
+|------------|---------|
+| `reception failed:` | header or chunks missing or damaged; lists which |
+| `transmission corrupted:` | all chunks arrived, but do not match the header's hash |
+| `decryption failed:` | all arrived intact; wrong passphrase, or data altered |
+| `refused:` | passphrase missing or unexpected, or unusable encryption settings |
+
+Fix what it says, then run `fax send` again.
+
+### Speed
+
+Files are at most 64 KiB.
+
+| mode | bytes/s | 1 KiB | 64 KiB |
+|------|---------|-------|--------|
+| `fastest`, `ultrasound-fastest` | ~23 | ~50 s | ~47 min |
+| `fast`, `ultrasound-fast` | ~13 | ~1.5 min | ~85 min |
+| `normal`, `ultrasound-normal`, `dt-fastest` | ~9 | ~2 min | ~2 h |
+| `dt-fast`, `dt-normal` | 3-5 | 4-6 min | 4-6 h |
+
+Slower modes cope better with noise and distance. Ultrasound modes need a
+speaker and microphone that reach 15 kHz; many laptops' do not.
+
+## How it works
+
+fax cuts the file into 128-byte chunks. Each chunk becomes one
+[ggwave](https://github.com/katzenpost/ggwave-rs) transmission with a CRC. A
+header with the size, the hash and the name (or the encryption settings)
+repeats every 16 chunks. With a passphrase, Argon2id turns it and a fresh
+random salt into a key, and XChaCha20-Poly1305 encrypts the file and its name
+before chunking. All
+cryptography comes from [hpqc](https://github.com/katzenpost/hpqc). Details:
+[docs/wire-format.md](docs/wire-format.md).
+
+## Security notes
+
+- **Without a passphrase**, anyone in earshot can record and read the file.
+- **The hash** catches damage in the air. It only proves who sent the file if
+  you compare it over a channel you trust, such as your voice.
+- **With a passphrase**, the file and its name are secret and tamper-evident
+  to anyone without the passphrase.
+- Encryption does not hide that a transfer happened, when, or its size.
+- A recording can be attacked offline. Argon2id slows guessing, but a short or
+  common passphrase still falls. Use a long random one.
+- A passphrase that leaks later decrypts old recordings.
+
+## Building and testing
+
+```bash
+cargo build --release
+cargo test
+```
+
+The tests send and receive through ggwave in memory; they use no sound
+devices. On FreeBSD, HardenedBSD and DragonFly fax uses OSS (`/dev/dsp`, or
+`FAX_DSP`). Elsewhere it uses cpal; on Linux install the ALSA headers
+(`libasound2-dev` or `alsa-lib-devel`).
+
+## Status
+
+Early: version 0.1.0. The wire format is version 2 and may change. It depends
+on hpqc's AEAD, hash and KDF schemes, from an unmerged hpqc pull request
+(katzenpost/hpqc#189).
+
+## License
+
+MIT; see [LICENSE](LICENSE). ggwave-rs is MIT. hpqc is AGPL-3.0-only.

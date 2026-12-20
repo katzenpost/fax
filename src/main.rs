@@ -8,8 +8,9 @@ use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 
+use fax::crypto::{self, Passphrase, Sealer, SecretBytes};
 use fax::modem::{Mode, Modulator};
-use fax::reception::End;
+use fax::reception::{End, Unlock};
 use fax::transfer::{CHUNK, Event, MAX_FILE, Offer, hash_grouped, sanitize_name};
 use fax::wire::{Header, Packet};
 use fax::{Heard, Outcome};
@@ -21,8 +22,9 @@ const VOLUME: u8 = 50;
 
 /// Send or receive a small file over a speaker and a microphone (ggwave), one way.
 ///
-/// There is no encryption: anyone in earshot can receive the file. Both ends print the file's
-/// BLAKE2b-256; compare them by eye or by voice.
+/// Without a passphrase there is no encryption: anyone in earshot can receive the file. With one
+/// (--passphrase-file or --passphrase, on both ends) the file and its name are encrypted and
+/// authenticated. Both ends print the file's BLAKE2b-256; compare them by eye or by voice.
 #[derive(Parser)]
 #[command(version)]
 struct Cli {
@@ -42,6 +44,18 @@ enum Command {
         /// How to sound: normal is slowest and sturdiest, fastest the most fragile.
         #[arg(long, value_enum, default_value = DEFAULT_MODE)]
         mode: Mode,
+        #[command(flatten)]
+        secret: Secret,
+        /// The passphrase KDF, by its hpqc name [default: Argon2id].
+        #[arg(long, requires = "secret")]
+        kdf: Option<String>,
+        /// The KDF's cost profile: rfc9106-low-memory (64 MiB) or the stronger rfc9106 (2 GiB)
+        /// [default: rfc9106-low-memory].
+        #[arg(long, requires = "secret")]
+        kdf_profile: Option<String>,
+        /// The AEAD, by its hpqc name [default: XChaCha20-Poly1305].
+        #[arg(long, requires = "secret")]
+        aead: Option<String>,
     },
     /// Listen for one file and save it as FILE, - for stdout, or by default under the
     /// sender's name in the current directory.
@@ -54,14 +68,84 @@ enum Command {
         /// Listen only for this mode (default: any).
         #[arg(long, value_enum)]
         mode: Option<Mode>,
+        #[command(flatten)]
+        secret: Secret,
+        /// The most memory, in MiB, the sender's KDF parameters may ask for.
+        #[arg(long, value_name = "MIB", default_value_t = crypto::DEFAULT_MAX_KDF_MEMORY >> 20)]
+        max_kdf_memory: u64,
     },
+}
+
+/// Where the passphrase comes from; without either, the file is not encrypted.
+#[derive(clap::Args)]
+#[group(id = "secret", multiple = false)]
+struct Secret {
+    /// Encrypt (send) or decrypt (recv) with the passphrase in FILE, less one trailing newline.
+    #[arg(long, value_name = "FILE")]
+    passphrase_file: Option<PathBuf>,
+    /// Encrypt (send) or decrypt (recv) with a passphrase typed at the terminal, without echo.
+    #[arg(long)]
+    passphrase: bool,
+}
+
+impl Secret {
+    /// The passphrase, if one was asked for; typed in twice when `confirm`.
+    fn read(&self, confirm: bool) -> Result<Option<Passphrase>, String> {
+        if let Some(f) = &self.passphrase_file {
+            return Passphrase::from_file(f).map(Some);
+        }
+        if !self.passphrase {
+            return Ok(None);
+        }
+        Passphrase::prompt(confirm, |prompt| {
+            rpassword::prompt_password(prompt)
+                .map(|p| SecretBytes::new(p.into_bytes()))
+                .map_err(|e| format!("reading the passphrase from the terminal: {e}"))
+        })
+        .map(Some)
+    }
 }
 
 fn main() -> ExitCode {
     let ui = Ui::new();
     let result = match Cli::parse().command {
-        Command::Send { file, name, mode } => send(&ui, &file, name, mode),
-        Command::Recv { file, force, mode } => recv(&ui, file, force, mode),
+        Command::Send {
+            file,
+            name,
+            mode,
+            secret,
+            kdf,
+            kdf_profile,
+            aead,
+        } => secret.read(true).and_then(|pass| {
+            let sealing = match pass {
+                Some(p) => Some((
+                    p,
+                    Sealer::new(
+                        kdf.as_deref().unwrap_or(crypto::DEFAULT_KDF),
+                        kdf_profile
+                            .as_deref()
+                            .unwrap_or(crypto::DEFAULT_KDF_PROFILE),
+                        aead.as_deref().unwrap_or(crypto::DEFAULT_AEAD),
+                    )?,
+                )),
+                None => None,
+            };
+            send(&ui, &file, name, mode, sealing)
+        }),
+        Command::Recv {
+            file,
+            force,
+            mode,
+            secret,
+            max_kdf_memory,
+        } => secret.read(false).and_then(|passphrase| {
+            let unlock = Unlock {
+                passphrase,
+                max_kdf_memory: max_kdf_memory.saturating_mul(1 << 20),
+            };
+            recv(&ui, file, force, mode, unlock)
+        }),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -152,6 +236,14 @@ fn left(d: Duration) -> String {
     }
 }
 
+/// What to call the file a header announces.
+fn label(h: &Header) -> String {
+    match h.sealed {
+        Some(_) => "encrypted file".into(),
+        None => shown(&h.name),
+    }
+}
+
 /// A name from the air, safe to print.
 fn shown(name: &str) -> String {
     name.chars()
@@ -159,7 +251,13 @@ fn shown(name: &str) -> String {
         .collect()
 }
 
-fn send(ui: &Ui, path: &Path, name: Option<String>, mode: Mode) -> Result<(), String> {
+fn send(
+    ui: &Ui,
+    path: &Path,
+    name: Option<String>,
+    mode: Mode,
+    sealing: Option<(Passphrase, Sealer)>,
+) -> Result<(), String> {
     let (data, default_name) = if path == Path::new("-") {
         let mut data = Vec::new();
         std::io::stdin()
@@ -182,17 +280,25 @@ fn send(ui: &Ui, path: &Path, name: Option<String>, mode: Mode) -> Result<(), St
                 .unwrap_or_default(),
         )
     };
-    let offer = Offer::new(&name.unwrap_or(default_name), data, CHUNK)
-        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let name = name.unwrap_or(default_name);
+    let size = data.len();
+    let offer = match &sealing {
+        Some((pass, sealer)) => Offer::encrypted(&name, data, CHUNK, pass, sealer),
+        None => Offer::new(&name, data, CHUNK),
+    }
+    .map_err(|e| format!("{}: {e}", path.display()))?;
     let packets = offer.schedule();
     let h = offer.header();
 
     let mut speaker = fax::audio::speaker()?;
     let modulator = Modulator::new(mode, VOLUME, speaker.rate())?;
+    let encrypted = match &h.sealed {
+        Some(s) => format!(", encrypted with {} {} and {}", s.kdf, s.kdf_params, s.aead),
+        None => String::new(),
+    };
     ui.line(&format!(
-        "fax: {} ({} bytes, {} chunks, mode {})",
-        ui.bold(&shown(&h.name)),
-        h.size,
+        "fax: {} ({size} bytes, {} chunks, mode {}{encrypted})",
+        ui.bold(&shown(&name)),
         h.chunks(),
         mode.name()
     ));
@@ -209,14 +315,14 @@ fn send(ui: &Ui, path: &Path, name: Option<String>, mode: Mode) -> Result<(), St
             }
             ui.progress(&format!(
                 "sending {}  {done}/{} chunks  {}",
-                shown(&h.name),
+                shown(&name),
                 h.chunks(),
                 left(rest)
             ));
         },
     )?;
     ui.line(&format!("fax: {}", ui.green("sent")));
-    ui.hash(&h.hash);
+    ui.hash(offer.file_hash());
     ui.line("fax: check that the receiver shows the same hash");
     Ok(())
 }
@@ -230,7 +336,13 @@ enum Dest {
     SenderName,
 }
 
-fn recv(ui: &Ui, file: Option<PathBuf>, force: bool, mode: Option<Mode>) -> Result<(), String> {
+fn recv(
+    ui: &Ui,
+    file: Option<PathBuf>,
+    force: bool,
+    mode: Option<Mode>,
+    unlock: Unlock,
+) -> Result<(), String> {
     let dest = match file {
         Some(f) if f == Path::new("-") => Dest::Stdout,
         Some(f) => Dest::File(f),
@@ -265,16 +377,17 @@ fn recv(ui: &Ui, file: Option<PathBuf>, force: bool, mode: Option<Mode>) -> Resu
     let mut refused: Option<String> = None;
     let mut current: Option<Header> = None;
     let (mut have, mut damaged) = (0, 0);
-    let outcome = fax::receive(&mut *mic, &modes, &stop, |heard| {
+    let outcome = fax::receive(&mut *mic, &modes, unlock, &stop, |heard| {
         match heard {
             Heard::Event(Event::Header(h)) => {
                 ui.line(&format!(
                     "fax: incoming {} ({} bytes, {} chunks)",
-                    ui.bold(&shown(&h.name)),
+                    ui.bold(&label(h)),
                     h.size,
                     h.chunks()
                 ));
-                if let Dest::SenderName = dest {
+                // An encrypted file's name is known only once it is decrypted.
+                if let (Dest::SenderName, None) = (&dest, &h.sealed) {
                     let t = PathBuf::from(sanitize_name(&h.name));
                     if t.exists() && !force {
                         refused = Some(format!(
@@ -287,7 +400,12 @@ fn recv(ui: &Ui, file: Option<PathBuf>, force: bool, mode: Option<Mode>) -> Resu
                 }
                 current = Some(h.clone());
             }
-            Heard::Event(Event::Chunk { have: n, .. }) => have = *n,
+            Heard::Event(Event::Chunk { have: n, of, .. }) => {
+                have = *n;
+                if have == *of && current.as_ref().is_some_and(|h| h.sealed.is_some()) {
+                    ui.line("fax: every chunk is in; deriving the key and decrypting");
+                }
+            }
             Heard::Event(Event::Rejected(_) | Event::BadChunk { .. }) => damaged += 1,
             Heard::Event(Event::Early { .. }) => have += 1,
             Heard::Event(_) => {}
@@ -299,7 +417,7 @@ fn recv(ui: &Ui, file: Option<PathBuf>, force: bool, mode: Option<Mode>) -> Resu
             }
         }
         let mut line = match &current {
-            Some(h) => format!("receiving {}  {have}/{} chunks", shown(&h.name), h.chunks()),
+            Some(h) => format!("receiving {}  {have}/{} chunks", label(h), h.chunks()),
             None => format!("receiving (header not yet heard)  {have} chunks"),
         };
         if damaged > 0 {
@@ -323,12 +441,31 @@ fn recv(ui: &Ui, file: Option<PathBuf>, force: bool, mode: Option<Mode>) -> Resu
     let h = reception
         .header()
         .expect("a complete reception has a header");
+    let name = reception
+        .file_name()
+        .expect("a complete reception has a name");
+    let checked = if h.sealed.is_some() {
+        "decrypted and authenticated"
+    } else {
+        "hash verified"
+    };
     ui.line(&format!(
-        "fax: {} {} bytes, hash verified",
+        "fax: {} {} {} bytes, {checked}",
         ui.green("received"),
+        ui.bold(&shown(name)),
         data.len()
     ));
-    ui.hash(&h.hash);
+    ui.hash(&crypto::hash(data));
+    if let (Dest::SenderName, Some(_)) = (&dest, &h.sealed) {
+        let t = PathBuf::from(sanitize_name(name));
+        if t.exists() && !force {
+            return Err(format!(
+                "{} exists; refusing to overwrite it, nothing saved (fax recv FILE to save \
+                 elsewhere, or --force)",
+                t.display()
+            ));
+        }
+    }
     match dest {
         Dest::Stdout => {
             let mut out = std::io::stdout().lock();
@@ -340,7 +477,7 @@ fn recv(ui: &Ui, file: Option<PathBuf>, force: bool, mode: Option<Mode>) -> Resu
         Dest::File(t) => save(ui, &t, data, force)?,
         Dest::SenderName => save(
             ui,
-            &target.unwrap_or_else(|| sanitize_name(&h.name).into()),
+            &target.unwrap_or_else(|| sanitize_name(name).into()),
             data,
             force,
         )?,
