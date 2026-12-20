@@ -92,12 +92,23 @@ the name it decrypts.
 A receiver with a passphrase accepts only an encrypted file, and one without a
 passphrase refuses an encrypted file as soon as its header arrives. A wrong
 passphrase, or a file or header altered on the way, fails decryption: `recv`
-saves nothing, exits non-zero, and says so in its report. The report's first
-line tells the kinds of failure apart: `decryption failed:` when every chunk
-arrived intact but the file would not open, `reception failed:` when the file
-did not arrive whole (a missed header, missing or damaged chunks, a hash
-mismatch), and `refused:` for a passphrase given or missing against the
-sender's choice.
+saves nothing, exits non-zero, and says so in its report.
+
+`recv` checks in order and reports only the first check that fails:
+
+1. Reception: the header arrived, and every chunk arrived and passed its CRC.
+   If not, the report starts `reception failed:` and lists what is missing or
+   damaged. No key is derived and nothing is decrypted.
+2. Integrity: the bytes received (for an encrypted file, the ciphertext) match
+   the BLAKE2b-256 in the header. If not, the report starts
+   `transmission corrupted:`.
+3. Decryption, only once both pass: the key is derived and the AEAD opens the
+   file. If it will not open, the report starts `decryption failed:` (a wrong
+   passphrase, or the file or its header altered).
+
+`refused:` reports a passphrase given or missing against the sender's choice,
+or encryption fields that cannot be used here (an unknown scheme, a KDF over
+`--max-kdf-memory`), found from the header before any chunk.
 
 Every cryptographic primitive (the BLAKE2b-256 hash, the KDF and the AEAD)
 comes from [hpqc](https://github.com/katzenpost/hpqc)'s scheme registries,
@@ -155,7 +166,10 @@ crc      u32      CRC-32 (IEEE) of every byte before it
     all. The bytes sent are the AEAD's ciphertext of `name length u8`, the
     name, and the file. Its associated data is the header without the file id,
     the hash, the last-packet flag and the CRC: `version, 'H', size,
-    chunk size, flags (2)`, then the five fields as sent.
+    chunk size, flags (2)`, then the five fields as sent. The hash covers the
+    ciphertext, so it cannot also be associated data (it does not exist until
+    the ciphertext does). It is checked before decrypting, and the AEAD's tag
+    covers the same ciphertext.
 - Data body: `index u16` (from 0), then the chunk: `chunk size` bytes, fewer
   only in the last chunk.
 
