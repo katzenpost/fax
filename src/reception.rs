@@ -3,7 +3,7 @@
 use std::fmt::Write as _;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use crate::crypto::{self, DEFAULT_MAX_KDF_MEMORY, OpenError, Passphrase};
+use crate::crypto::{self, KdfLimits, OpenError, Passphrase};
 use crate::transfer::{self, Event, Incoming, format_chunks, hash_grouped};
 use crate::wire::{Header, Reject};
 
@@ -31,21 +31,12 @@ pub enum End {
 }
 
 /// What a receiver opens encrypted files with.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct Unlock {
     /// The passphrase; with one, only an encrypted file is accepted.
     pub passphrase: Option<Passphrase>,
-    /// The most memory the sender's KDF parameters may ask for, in bytes.
-    pub max_kdf_memory: u64,
-}
-
-impl Default for Unlock {
-    fn default() -> Unlock {
-        Unlock {
-            passphrase: None,
-            max_kdf_memory: DEFAULT_MAX_KDF_MEMORY,
-        }
-    }
+    /// The KDF parameters accepted from a sender, checked before deriving.
+    pub kdf_limits: KdfLimits,
 }
 
 /// Everything noticed during one reception. Times are seconds since listening began.
@@ -106,7 +97,7 @@ impl Reception {
         match (&h.sealed, &self.unlock.passphrase) {
             (Some(_), None) => Some(End::Locked),
             (None, Some(_)) => Some(End::NotEncrypted),
-            (Some(s), Some(_)) => crypto::check(s, self.unlock.max_kdf_memory)
+            (Some(s), Some(_)) => crypto::check(s, &self.unlock.kdf_limits)
                 .err()
                 .map(End::Unopened),
             (None, None) => None,
@@ -134,7 +125,7 @@ impl Reception {
             sealed,
             sent,
             &h.associated_data(),
-            self.unlock.max_kdf_memory,
+            &self.unlock.kdf_limits,
         );
         self.decryption_attempted = true;
         match opened.map(|plain| transfer::unpack(&plain)) {
@@ -232,8 +223,7 @@ impl Reception {
                  its header was altered"
                     .into()
             }
-            End::Unopened(e) if self.decryption_attempted => e.to_string(),
-            End::Unopened(e) => format!("the file cannot be decrypted here: {e}"),
+            End::Unopened(e) => e.to_string(),
         };
         // The checks run in order, and the first that fails is the only one reported: reception
         // (the header and every chunk, each passing its CRC), then the integrity of the whole
@@ -397,6 +387,10 @@ impl Reception {
             End::Unopened(OpenError::TooCostly { .. }) => {
                 "raise --max-kdf-memory if this machine has the memory, or have the sender use \
                  the default --kdf-profile"
+            }
+            End::Unopened(OpenError::UnknownParams { .. } | OpenError::OverCap(_)) => {
+                "have the sender use a --kdf-profile, or receive with --allow-custom-kdf if you \
+                 trust these parameters"
             }
             End::Unopened(_) => "have the sender use the default --kdf and --aead",
             _ => "",
@@ -635,7 +629,7 @@ mod tests {
         fn unlock(p: &str) -> Unlock {
             Unlock {
                 passphrase: Some(pass(p)),
-                ..Unlock::default()
+                kdf_limits: crate::crypto::tests::TEST_LIMITS,
             }
         }
 
@@ -813,15 +807,36 @@ mod tests {
                 end,
                 End::Unopened(OpenError::TooCostly {
                     needs: 4 << 30,
-                    limit: 2 << 30
+                    limit: 64 << 20
                 })
             );
             let r = report(&rx, &end);
             assert!(
-                r.contains("needs 4096 MiB of memory, more than the limit of 2048 MiB"),
+                r.contains("needs 4096 MiB of memory, more than the limit of 64 MiB"),
                 "{r}"
             );
-            assert!(r.contains("--max-kdf-memory"), "{r}");
+            assert!(
+                r.starts_with("refused:") && r.contains("--max-kdf-memory 4096 allows it"),
+                "{r}"
+            );
+        }
+
+        #[test]
+        fn unknown_kdf_parameters_are_refused_at_the_header() {
+            // Real default receiver limits: the cheap test parameters are no profile.
+            let mut rx = Reception::with(Unlock {
+                passphrase: Some(pass("right")),
+                ..Unlock::default()
+            });
+            let (_, end) = rx.accept(&offer(&data(300)).schedule()[0].encode(), 0.0);
+            let end = end.unwrap();
+            assert!(!rx.decryption_attempted());
+            let r = report(&rx, &end);
+            assert!(
+                r.starts_with("refused: unknown key-stretching parameters Argon2id m=64,t=1,p=1"),
+                "{r}"
+            );
+            assert!(r.contains("--allow-custom-kdf"), "{r}");
         }
     }
 }

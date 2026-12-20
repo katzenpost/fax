@@ -22,8 +22,38 @@ pub const DEFAULT_KDF_PROFILE: &str = "rfc9106-low-memory";
 /// The AEAD a sender uses unless told otherwise.
 pub const DEFAULT_AEAD: &str = "XChaCha20-Poly1305";
 /// The most memory a receiver lets the sender's KDF parameters ask for, unless told otherwise:
-/// enough for RFC 9106's 2 GiB profile.
-pub const DEFAULT_MAX_KDF_MEMORY: u64 = 2 << 30;
+/// enough for RFC 9106's 64 MiB low-memory profile, the sender's default, and not its 2 GiB one.
+pub const DEFAULT_MAX_KDF_MEMORY: u64 = 64 << 20;
+/// With custom KDF parameters allowed, the most passes (Argon2's `t`) they may ask for.
+pub const MAX_CUSTOM_PASSES: u32 = 10;
+/// With custom KDF parameters allowed, the most lanes (Argon2's `p`) they may ask for.
+pub const MAX_CUSTOM_LANES: u32 = 16;
+/// With custom KDF parameters allowed, the most work they may ask for: memory in bytes times
+/// passes. 8 GiB: four times RFC 9106's 2 GiB, one-pass profile.
+pub const MAX_CUSTOM_WORK: u64 = 8 << 30;
+
+/// The KDF parameters a receiver (or a sender, of its own) accepts.
+///
+/// By default only the exact parameters of the KDF's named profiles, within `max_memory`. With
+/// `allow_custom`, other parameters too, within [`MAX_CUSTOM_PASSES`], [`MAX_CUSTOM_LANES`],
+/// `max_memory` and [`MAX_CUSTOM_WORK`]. Either way they are checked before anything is
+/// derived, so a header cannot make the receiver work without bound.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KdfLimits {
+    /// The most memory, in bytes.
+    pub max_memory: u64,
+    /// Accept parameters that are not one of the KDF's profiles, within the caps.
+    pub allow_custom: bool,
+}
+
+impl Default for KdfLimits {
+    fn default() -> KdfLimits {
+        KdfLimits {
+            max_memory: DEFAULT_MAX_KDF_MEMORY,
+            allow_custom: false,
+        }
+    }
+}
 
 /// BLAKE2b-256 of `data`, from hpqc.
 pub fn hash(data: &[u8]) -> [u8; 32] {
@@ -84,6 +114,8 @@ pub struct Sealer {
     kdf: Arc<dyn pwkdf::Scheme>,
     params: Params,
     aead: Arc<dyn aead::Scheme>,
+    /// What the parameters must pass: a sender sends nothing a default receiver would refuse.
+    limits: KdfLimits,
 }
 
 impl Sealer {
@@ -108,11 +140,21 @@ impl Sealer {
                 names(aead::schemes::all().iter().map(|s| s.name()))
             )
         })?;
-        Ok(Sealer { kdf, params, aead })
+        Ok(Sealer {
+            kdf,
+            params,
+            aead,
+            // Only the KDF's profiles, at any memory: --kdf-profile rfc9106 needs the receiver
+            // to raise --max-kdf-memory, which [`Sealer::memory`] tells the sender.
+            limits: KdfLimits {
+                max_memory: u64::MAX,
+                allow_custom: false,
+            },
+        })
     }
 
     /// Fresh encryption fields: a new random salt, so a new key, every time; and a nonce chosen
-    /// as the AEAD's nonce policy allows.
+    /// as the AEAD's nonce policy allows. Refuses parameters a default receiver would refuse.
     pub fn fresh(&self) -> Result<Sealed, String> {
         let mut salt = vec![0u8; self.kdf.salt_size()];
         getrandom::fill(&mut salt).map_err(|e| format!("random numbers: {e}"))?;
@@ -125,13 +167,21 @@ impl Sealer {
             )
             .map_err(|e| format!("{}: {e}", self.aead.name()))?,
         };
-        Ok(Sealed {
+        let sealed = Sealed {
             kdf: self.kdf.name().into(),
             kdf_params: self.params.to_string(),
             salt,
             aead: self.aead.name().into(),
             nonce,
-        })
+        };
+        check(&sealed, &self.limits).map_err(|e| format!("a receiver would refuse this: {e}"))?;
+        Ok(sealed)
+    }
+
+    /// The memory, in bytes, the KDF takes with these parameters; a receiver needs
+    /// `--max-kdf-memory` at least this.
+    pub fn memory(&self) -> u64 {
+        self.kdf.memory_size(&self.params).unwrap_or(u64::MAX)
     }
 
     /// The bytes the AEAD adds.
@@ -155,6 +205,10 @@ pub enum OpenError {
     BadFields(String),
     /// The KDF parameters ask for more memory than the receiver allows.
     TooCostly { needs: u64, limit: u64 },
+    /// KDF parameters that are none of the KDF's profiles, with custom parameters not allowed.
+    UnknownParams { kdf: String, params: String },
+    /// Custom KDF parameters over a cap.
+    OverCap(String),
     /// The AEAD refused: a wrong passphrase, or a changed ciphertext or header.
     Failed,
 }
@@ -163,18 +217,23 @@ impl std::fmt::Display for OpenError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mib = |n: u64| n.div_ceil(1 << 20);
         match self {
-            OpenError::UnknownKdf(n) => write!(f, "it was encrypted with KDF {n:?}, unknown here"),
-            OpenError::UnknownAead(n) => {
-                write!(f, "it was encrypted with AEAD {n:?}, unknown here")
-            }
-            OpenError::BadFields(e) => write!(f, "its encryption fields are invalid: {e}"),
+            OpenError::UnknownKdf(n) => write!(f, "unknown key-stretching scheme {n:?}"),
+            OpenError::UnknownAead(n) => write!(f, "unknown AEAD {n:?}"),
+            OpenError::BadFields(e) => write!(f, "invalid encryption fields: {e}"),
             OpenError::TooCostly { needs, limit } => write!(
                 f,
-                "its passphrase KDF needs {} MiB of memory, more than the limit of {} MiB \
-                 (--max-kdf-memory)",
+                "the key stretching needs {} MiB of memory, more than the limit of {} MiB \
+                 (--max-kdf-memory {} allows it)",
                 mib(*needs),
-                mib(*limit)
+                mib(*limit),
+                mib(*needs)
             ),
+            OpenError::UnknownParams { kdf, params } => write!(
+                f,
+                "unknown key-stretching parameters {kdf} {params}: not one of its profiles \
+                 (--allow-custom-kdf accepts them within caps)"
+            ),
+            OpenError::OverCap(e) => write!(f, "key-stretching parameters over a cap: {e}"),
             OpenError::Failed => write!(
                 f,
                 "decryption failed: the passphrase is wrong, or the file or its header was altered"
@@ -183,9 +242,9 @@ impl std::fmt::Display for OpenError {
     }
 }
 
-/// The schemes `sealed` names, checked: known, valid parameters, and a KDF that needs no more
-/// than `max_memory` bytes.
-fn schemes(sealed: &Sealed, max_memory: u64) -> Result<Sealer, OpenError> {
+/// The schemes `sealed` names, checked without deriving anything: known schemes, valid
+/// parameters within `limits`, and a salt and nonce of the right sizes.
+fn schemes(sealed: &Sealed, limits: &KdfLimits) -> Result<Sealer, OpenError> {
     let kdf = pwkdf::schemes::by_name(&sealed.kdf)
         .ok_or_else(|| OpenError::UnknownKdf(sealed.kdf.clone()))?;
     let aead = aead::schemes::by_name(&sealed.aead)
@@ -194,11 +253,24 @@ fn schemes(sealed: &Sealed, max_memory: u64) -> Result<Sealer, OpenError> {
     let params = Params::parse(&sealed.kdf_params).map_err(bad)?;
     kdf.check_params(&params).map_err(bad)?;
     let needs = kdf.memory_size(&params).map_err(bad)?;
-    if needs > max_memory {
+    if needs > limits.max_memory {
         return Err(OpenError::TooCostly {
             needs,
-            limit: max_memory,
+            limit: limits.max_memory,
         });
+    }
+    let profile = kdf
+        .profiles()
+        .iter()
+        .any(|p| kdf.profile(p).as_ref() == Some(&params));
+    if !profile {
+        if !limits.allow_custom {
+            return Err(OpenError::UnknownParams {
+                kdf: kdf.name().into(),
+                params: params.to_string(),
+            });
+        }
+        check_caps(kdf.name(), &params, needs)?;
     }
     if sealed.salt.len() < kdf.salt_size() {
         return Err(OpenError::BadFields(format!(
@@ -216,12 +288,42 @@ fn schemes(sealed: &Sealed, max_memory: u64) -> Result<Sealer, OpenError> {
             aead.nonce_size()
         )));
     }
-    Ok(Sealer { kdf, params, aead })
+    Ok(Sealer {
+        kdf,
+        params,
+        aead,
+        limits: *limits,
+    })
 }
 
-/// Checks, before anything is derived, that `sealed` can be opened here.
-pub fn check(sealed: &Sealed, max_memory: u64) -> Result<(), OpenError> {
-    schemes(sealed, max_memory).map(|_| ())
+/// Checks custom KDF parameters, which need memory `needs`, against the caps. Only parameters
+/// with passes `t` and lanes `p` (Argon2's) can be capped, so any others are refused.
+fn check_caps(kdf: &str, params: &Params, needs: u64) -> Result<(), OpenError> {
+    let (Some(t), Some(p)) = (params.get("t"), params.get("p")) else {
+        return Err(OpenError::UnknownParams {
+            kdf: kdf.into(),
+            params: params.to_string(),
+        });
+    };
+    let over = if t > MAX_CUSTOM_PASSES {
+        format!("{t} passes, more than {MAX_CUSTOM_PASSES}")
+    } else if p > MAX_CUSTOM_LANES {
+        format!("{p} lanes, more than {MAX_CUSTOM_LANES}")
+    } else if needs.saturating_mul(t as u64) > MAX_CUSTOM_WORK {
+        format!(
+            "{} MiB times {t} passes, more than {} MiB-passes",
+            needs >> 20,
+            MAX_CUSTOM_WORK >> 20
+        )
+    } else {
+        return Ok(());
+    };
+    Err(OpenError::OverCap(over))
+}
+
+/// Checks, before anything is derived, that `sealed` can be opened within `limits`.
+pub fn check(sealed: &Sealed, limits: &KdfLimits) -> Result<(), OpenError> {
+    schemes(sealed, limits).map(|_| ())
 }
 
 impl Sealer {
@@ -243,22 +345,26 @@ pub fn seal(
     plaintext: &[u8],
     associated_data: &[u8],
 ) -> Result<Vec<u8>, String> {
-    let s = schemes(sealed, u64::MAX).map_err(|e| e.to_string())?;
+    let unbounded = KdfLimits {
+        max_memory: u64::MAX,
+        allow_custom: true,
+    };
+    let s = schemes(sealed, &unbounded).map_err(|e| e.to_string())?;
     let key = s.key(passphrase, &sealed.salt)?;
     s.aead
         .seal(&key, &sealed.nonce, plaintext, associated_data)
         .map_err(|e| format!("{}: {e}", s.aead.name()))
 }
 
-/// Reverses [`seal`], refusing KDF parameters that need more than `max_memory` bytes.
+/// Reverses [`seal`], first refusing KDF parameters outside `limits`.
 pub fn open(
     passphrase: &Passphrase,
     sealed: &Sealed,
     ciphertext: &[u8],
     associated_data: &[u8],
-    max_memory: u64,
+    limits: &KdfLimits,
 ) -> Result<SecretBytes, OpenError> {
-    let s = schemes(sealed, max_memory)?;
+    let s = schemes(sealed, limits)?;
     let key = s
         .key(passphrase, &sealed.salt)
         .map_err(OpenError::BadFields)?;
@@ -270,14 +376,23 @@ pub fn open(
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::time::{Duration, Instant};
+
     use super::*;
 
-    /// Cheap Argon2id parameters for tests.
+    /// Cheap Argon2id parameters for tests: not a profile, so allowed only as custom.
     pub(crate) const CHEAP: &str = "m=64,t=1,p=1";
+
+    /// Limits that accept [`CHEAP`].
+    pub(crate) const TEST_LIMITS: KdfLimits = KdfLimits {
+        max_memory: DEFAULT_MAX_KDF_MEMORY,
+        allow_custom: true,
+    };
 
     pub(crate) fn sealer() -> Sealer {
         let mut s = Sealer::new(DEFAULT_KDF, DEFAULT_KDF_PROFILE, DEFAULT_AEAD).unwrap();
         s.params = Params::parse(CHEAP).unwrap();
+        s.limits = TEST_LIMITS;
         s
     }
 
@@ -291,12 +406,8 @@ pub(crate) mod tests {
         let f = real.fresh().unwrap();
         assert_eq!(f.kdf_params, "m=65536,t=3,p=4");
         assert!(f.fits());
-        let strong = Sealer::new("argon2id", "rfc9106", "xchacha20-poly1305").unwrap();
-        assert!(strong.fresh().unwrap().fits());
-        assert_eq!(
-            check(&strong.fresh().unwrap(), DEFAULT_MAX_KDF_MEMORY),
-            Ok(())
-        );
+        assert_eq!(check(&f, &KdfLimits::default()), Ok(()));
+        assert_eq!(real.memory(), DEFAULT_MAX_KDF_MEMORY);
 
         let s = sealer();
         let (a, b) = (s.fresh().unwrap(), s.fresh().unwrap());
@@ -305,28 +416,114 @@ pub(crate) mod tests {
         let c = seal(&pass("pw"), &a, b"secret", b"ad").unwrap();
         assert_eq!(c.len(), 6 + s.tag_size());
         assert_eq!(
-            &open(&pass("pw"), &a, &c, b"ad", DEFAULT_MAX_KDF_MEMORY).unwrap()[..],
+            &open(&pass("pw"), &a, &c, b"ad", &TEST_LIMITS).unwrap()[..],
             b"secret"
         );
         assert_eq!(
-            open(&pass("pW"), &a, &c, b"ad", DEFAULT_MAX_KDF_MEMORY),
+            open(&pass("pW"), &a, &c, b"ad", &TEST_LIMITS),
             Err(OpenError::Failed)
         );
         assert_eq!(
-            open(&pass("pw"), &a, &c, b"aD", DEFAULT_MAX_KDF_MEMORY),
+            open(&pass("pw"), &a, &c, b"aD", &TEST_LIMITS),
             Err(OpenError::Failed)
         );
+    }
+
+    #[test]
+    fn the_strong_profile_needs_the_receiver_to_opt_in() {
+        let strong = Sealer::new("argon2id", "rfc9106", "xchacha20-poly1305").unwrap();
+        let f = strong.fresh().unwrap();
+        assert!(f.fits());
+        assert_eq!(strong.memory(), 2 << 30);
+        let e = check(&f, &KdfLimits::default()).unwrap_err();
+        assert_eq!(
+            e,
+            OpenError::TooCostly {
+                needs: 2 << 30,
+                limit: 64 << 20
+            }
+        );
+        assert!(
+            e.to_string().contains("--max-kdf-memory 2048 allows it"),
+            "{e}"
+        );
+        let raised = KdfLimits {
+            max_memory: 2 << 30,
+            ..KdfLimits::default()
+        };
+        assert_eq!(check(&f, &raised), Ok(()));
     }
 
     #[test]
     fn unique_nonce_aeads_get_a_fixed_nonce_under_a_fresh_key() {
         let mut s = Sealer::new(DEFAULT_KDF, DEFAULT_KDF_PROFILE, "ChaCha20-Poly1305").unwrap();
         s.params = Params::parse(CHEAP).unwrap();
+        s.limits = TEST_LIMITS;
         let (a, b) = (s.fresh().unwrap(), s.fresh().unwrap());
         assert_eq!(a.nonce, vec![0; 12]);
         assert_ne!(a.salt, b.salt);
         let c = seal(&pass("pw"), &a, b"x", b"").unwrap();
-        assert_eq!(&open(&pass("pw"), &a, &c, b"", 1 << 20).unwrap()[..], b"x");
+        assert_eq!(
+            &open(&pass("pw"), &a, &c, b"", &TEST_LIMITS).unwrap()[..],
+            b"x"
+        );
+    }
+
+    /// `open` with `params`, under `limits`: its error, and how long it took.
+    fn refused(params: &str, limits: &KdfLimits) -> (OpenError, Duration) {
+        let mut s = sealer().fresh().unwrap();
+        s.kdf_params = params.into();
+        let t = Instant::now();
+        let e = open(&pass("pw"), &s, &[0; 32], b"", limits).unwrap_err();
+        (e, t.elapsed())
+    }
+
+    #[test]
+    fn costly_parameters_are_refused_at_once_without_deriving() {
+        let custom = KdfLimits {
+            max_memory: 2 << 30,
+            allow_custom: true,
+        };
+        let cases: [(&str, &KdfLimits, &str); 8] = [
+            // Not a profile: refused by default, whatever it costs.
+            (
+                "m=65536,t=4294967295,p=4",
+                &KdfLimits::default(),
+                "unknown key-stretching parameters",
+            ),
+            (
+                "m=65536,t=3,p=255",
+                &KdfLimits::default(),
+                "unknown key-stretching parameters",
+            ),
+            (
+                "m=64,t=1,p=1",
+                &KdfLimits::default(),
+                "unknown key-stretching parameters",
+            ),
+            // Custom parameters, over a cap.
+            ("m=65536,t=4294967295,p=4", &custom, "passes, more than 10"),
+            ("m=65536,t=3,p=255", &custom, "lanes, more than 16"),
+            // Huge lanes need huge memory, caught by the memory limit first.
+            (
+                "m=134217720,t=1,p=16777215",
+                &custom,
+                "more than the limit of 2048 MiB",
+            ),
+            (
+                "m=4194304,t=1,p=4",
+                &custom,
+                "more than the limit of 2048 MiB",
+            ),
+            ("m=2097152,t=5,p=4", &custom, "2048 MiB times 5 passes"),
+        ];
+        for (params, limits, says) in cases {
+            let (e, took) = refused(params, limits);
+            assert!(e.to_string().contains(says), "{params}: {e}");
+            assert!(took < Duration::from_millis(50), "{params}: took {took:?}");
+        }
+        // Within the caps, custom parameters are derived and the AEAD tried.
+        assert_eq!(refused("m=128,t=10,p=16", &custom).0, OpenError::Failed);
     }
 
     #[test]
@@ -335,15 +532,11 @@ pub(crate) mod tests {
         let with = |f: &dyn Fn(&mut Sealed)| {
             let mut x = s.clone();
             f(&mut x);
-            check(&x, DEFAULT_MAX_KDF_MEMORY)
+            let t = Instant::now();
+            let r = open(&pass("pw"), &x, &[0; 32], b"", &TEST_LIMITS);
+            assert!(t.elapsed() < Duration::from_millis(50));
+            r.map(|_| ())
         };
-        assert_eq!(
-            with(&|x| x.kdf_params = "m=4294967292,t=1,p=1".into()),
-            Err(OpenError::TooCostly {
-                needs: 4294967292 << 10,
-                limit: DEFAULT_MAX_KDF_MEMORY
-            })
-        );
         assert!(matches!(
             with(&|x| x.kdf_params = "m=64,t=1".into()),
             Err(OpenError::BadFields(_))
@@ -364,14 +557,14 @@ pub(crate) mod tests {
             with(&|x| x.aead = "AES-128-GCM".into()),
             Err(OpenError::UnknownAead("AES-128-GCM".into()))
         );
-        let real = Sealer::new(DEFAULT_KDF, DEFAULT_KDF_PROFILE, DEFAULT_AEAD)
-            .unwrap()
-            .fresh()
-            .unwrap();
-        assert!(matches!(
-            check(&real, 32 << 20),
-            Err(OpenError::TooCostly { .. })
-        ));
+    }
+
+    #[test]
+    fn a_sender_refuses_what_a_default_receiver_would() {
+        let mut s = Sealer::new(DEFAULT_KDF, DEFAULT_KDF_PROFILE, DEFAULT_AEAD).unwrap();
+        s.params = Params::parse(CHEAP).unwrap();
+        let e = s.fresh().unwrap_err();
+        assert!(e.contains("unknown key-stretching parameters"), "{e}");
     }
 
     #[test]

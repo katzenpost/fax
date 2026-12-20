@@ -75,9 +75,10 @@ fax send report.txt --passphrase   # asks twice; stops if they differ
 | `--mode M` | both | `normal`, `fast` (send default), `fastest`, `ultrasound-*`, `dt-*`; recv hears all by default |
 | `--passphrase-file F` | both | passphrase from file F, one trailing newline dropped |
 | `--passphrase` | both | type the passphrase at the terminal |
-| `--kdf-profile P` | send | `rfc9106-low-memory` (64 MiB, default) or `rfc9106` (2 GiB) |
+| `--kdf-profile P` | send | `rfc9106-low-memory` (64 MiB, default) or `rfc9106` (2 GiB; the receiver needs `--max-kdf-memory 2048`) |
 | `--kdf`, `--aead` | send | other hpqc schemes by name (defaults `Argon2id`, `XChaCha20-Poly1305`) |
-| `--max-kdf-memory MIB` | recv | refuse KDF settings needing more (default 2048) |
+| `--max-kdf-memory MIB` | recv | refuse KDF settings needing more (default 64; 2048 accepts `rfc9106`) |
+| `--allow-custom-kdf` | recv | accept KDF settings other than the named profiles, within caps: 10 passes, 16 lanes, `--max-kdf-memory`, 8 GiB × passes |
 | `--force` | recv | overwrite an existing file |
 
 ### When a transfer fails
@@ -90,7 +91,7 @@ the first check that failed:
 | `reception failed:` | header or chunks missing or damaged; lists which |
 | `transmission corrupted:` | all chunks arrived, but do not match the header's hash |
 | `decryption failed:` | all arrived intact; wrong passphrase, or data altered |
-| `refused:` | passphrase missing or unexpected, or unusable encryption settings |
+| `refused:` | passphrase missing or unexpected, or encryption settings not allowed here (unknown scheme or parameters, too much memory); names the flag that allows them |
 
 Fix what it says, then run `fax send` again.
 
@@ -130,6 +131,9 @@ cryptography comes from [hpqc](https://github.com/katzenpost/hpqc). Details:
 - A recording can be attacked offline. Argon2id slows guessing, but a short or
   common passphrase still falls. Use a long random one.
 - A passphrase that leaks later decrypts old recordings.
+- A receiver checks the sender's key-stretching settings before using them:
+  by default only the `rfc9106-low-memory` profile, so a forged header cannot
+  make it work or allocate without bound.
 
 ## Building and testing
 

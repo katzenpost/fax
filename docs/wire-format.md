@@ -84,3 +84,18 @@ The receiver:
 Version 2 adds encryption. An unencrypted version 2 transfer is laid out as in
 version 1, apart from the version byte. fax refuses other versions and names
 them in its report.
+
+## KDF parameters a receiver accepts
+
+The parameters come from the sender, so the receiver checks them before
+deriving anything:
+
+- By default, only the exact parameters of one of the KDF's named profiles
+  (`rfc9106-low-memory`: `m=65536,t=3,p=4`; `rfc9106`: `m=2097152,t=1,p=4`),
+  needing no more memory than `--max-kdf-memory` (default 64 MiB, which admits
+  only `rfc9106-low-memory`).
+- With `--allow-custom-kdf`, other Argon2id parameters within caps: `t` at most
+  10, `p` at most 16, memory at most `--max-kdf-memory`, and memory times `t`
+  at most 8 GiB.
+
+A sender refuses to send parameters that are none of the profiles.

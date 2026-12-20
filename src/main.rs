@@ -70,9 +70,14 @@ enum Command {
         mode: Option<Mode>,
         #[command(flatten)]
         secret: Secret,
-        /// The most memory, in MiB, the sender's KDF parameters may ask for.
+        /// The most memory, in MiB, the sender's KDF parameters may ask for. The default fits
+        /// the rfc9106-low-memory profile; 2048 also accepts rfc9106.
         #[arg(long, value_name = "MIB", default_value_t = crypto::DEFAULT_MAX_KDF_MEMORY >> 20)]
         max_kdf_memory: u64,
+        /// Accept KDF parameters other than its named profiles, within caps: at most 10
+        /// passes, 16 lanes, --max-kdf-memory, and 8 GiB of memory times passes.
+        #[arg(long)]
+        allow_custom_kdf: bool,
     },
 }
 
@@ -139,10 +144,14 @@ fn main() -> ExitCode {
             mode,
             secret,
             max_kdf_memory,
+            allow_custom_kdf,
         } => secret.read(false).and_then(|passphrase| {
             let unlock = Unlock {
                 passphrase,
-                max_kdf_memory: max_kdf_memory.saturating_mul(1 << 20),
+                kdf_limits: crypto::KdfLimits {
+                    max_memory: max_kdf_memory.saturating_mul(1 << 20),
+                    allow_custom: allow_custom_kdf,
+                },
             };
             recv(&ui, file, force, mode, unlock)
         }),
@@ -302,6 +311,14 @@ fn send(
         h.chunks(),
         mode.name()
     ));
+    if let Some((_, sealer)) = &sealing
+        && sealer.memory() > crypto::DEFAULT_MAX_KDF_MEMORY
+    {
+        ui.line(&format!(
+            "fax: the receiver needs --max-kdf-memory {} for this profile",
+            sealer.memory().div_ceil(1 << 20)
+        ));
+    }
 
     let mut done = 0;
     fax::send(
