@@ -1,2 +1,115 @@
 # fax
-Send or receive a small file over speakers and microphone (ggwave)
+
+Send or receive a small file over a speaker and a microphone, with
+[ggwave](https://github.com/katzenpost/ggwave-rs).
+
+fax is for moving one small file (a public key, a config file, a few lines of
+text) onto a machine you have no other way into yet: an air-gapped system, or
+one you have no secure channel to. One machine plays the file as sound, the
+other listens. It is one way only: one process sends or receives, never both,
+with no acknowledgements and no back channel.
+
+**There is no encryption.** Anyone in earshot can record and decode the file.
+What fax does give you is a check that the file arrived intact: both ends print
+the file's BLAKE2b-256 hash in groups of four. Compare them by eye, or read
+them aloud, before you trust the file.
+
+## Usage
+
+```sh
+fax send report.txt           # play report.txt
+fax send - --name key.pub     # play stdin, sent under the name key.pub
+fax recv                      # receive one file, saved under the sender's name here
+fax recv saved.txt            # receive one file, saved as saved.txt
+fax recv - > out.bin          # receive one file to stdout
+```
+
+Start `fax recv` first, then `fax send` on the other machine. The sender plays
+a short lock-on tone, then the file, showing one progress line and the hash at
+the end. The receiver shows the file's name and size when its header arrives,
+one progress line, and at the end the verified hash, then exits.
+
+- `--mode` (both ends): `normal`, `fast` (the default for `send`), `fastest`,
+  `ultrasound-normal`, `ultrasound-fast`, `ultrasound-fastest`, `dt-normal`,
+  `dt-fast`, `dt-fastest`. `recv` listens for every mode unless given one.
+- `--force` (`recv`): overwrite an existing file. Without it fax never
+  overwrites anything.
+
+The received name is only a suggestion: fax strips directories, control and
+shell-awkward characters and leading dots from it before saving.
+
+If anything is missing or damaged, `recv` saves nothing, exits non-zero, and
+prints a report: whether the header arrived (name, size, chunk count, expected
+hash), how many chunks arrived, the missing chunk numbers and the byte ranges
+they cover, packets that failed their checksum, both hashes if the whole file
+did not match, when listening started and stopped and the longest silence, any
+microphone error, and what to try next. Then run `fax send` again.
+
+`recv` ends when the file is complete, when the sender's last packet arrives,
+after 60 seconds with nothing heard once a transmission has begun, or on
+Ctrl-C.
+
+## Speed
+
+ggwave carries at most 140 bytes per transmission. fax files are at most
+64 KiB. Measured from the sound fax makes (headers, error correction and gaps
+included):
+
+| mode                       | file bytes/s | 1 KiB  | 64 KiB    |
+|----------------------------|--------------|--------|-----------|
+| `normal`, `ultrasound-normal`   | ~9      | ~2 min | ~2 h      |
+| `fast`, `ultrasound-fast`       | ~13     | ~1.5 min | ~85 min |
+| `fastest`, `ultrasound-fastest` | ~23     | ~50 s  | ~47 min   |
+| `dt-fastest`                    | ~9      | ~2 min | ~2 h      |
+| `dt-fast`, `dt-normal`          | 3-5     | 4-6 min | 4-6 h    |
+
+Slower modes survive noise and distance better. Ultrasound modes (15 kHz and
+up) need a speaker and microphone that reach that high; many laptops' do not.
+
+## Audio
+
+On FreeBSD (and HardenedBSD, DragonFly) fax uses OSS directly through
+`/dev/dsp`, or the device named by `FAX_DSP`. Elsewhere it uses
+[cpal](https://github.com/RustAudio/cpal): ALSA on Linux, CoreAudio on macOS,
+WASAPI on Windows. It plays and records 16-bit mono at 48 kHz where the device
+allows, and whatever rate the device offers otherwise.
+
+## Wire format (version 1)
+
+Each ggwave transmission carries one packet of at most 140 bytes. Integers are
+big-endian.
+
+```text
+version  u8       1
+kind     u8       'H' header, 'D' data
+file id  [u8; 4]  the first 4 bytes of the file's BLAKE2b-256
+body     ...
+crc      u32      CRC-32 (IEEE) of every byte before it
+```
+
+- Header body: `size u32`, `chunk size u8` (128), `flags u8`, the whole
+  BLAKE2b-256 (`[u8; 32]`), then the file name in UTF-8 (at most 92 bytes).
+  Flag bit 0 marks the sender's last packet; other bits are zero.
+- Data body: `index u16` (from 0), then the chunk: `chunk size` bytes, fewer
+  only in the last chunk.
+
+The sender plays the header, then every chunk in order, with the header again
+after every 16 chunks and once more at the end, marked last. A receiver that
+misses the first header keeps chunks with the same file id until a later
+header arrives. Packets that fail their CRC are dropped; chunks that do not fit
+the header (index or length) are dropped. When every chunk is in, the receiver
+checks the whole file's BLAKE2b-256 against the header's before saving.
+
+## Building
+
+```sh
+cargo build --release   # target/release/fax
+cargo test              # round trips through ggwave in memory; no sound devices
+```
+
+On Linux, cpal needs the ALSA development files (`libasound2-dev` or
+`alsa-lib-devel`).
+
+## Licence
+
+MIT; see `LICENSE`. ggwave-rs is MIT as well.
