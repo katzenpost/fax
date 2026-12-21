@@ -145,9 +145,12 @@ devices. On FreeBSD, HardenedBSD and DragonFly fax uses OSS (`/dev/dsp`, or
 
 ## Status
 
-Early: version 0.1.0. The wire format is version 2 and may change. It depends
-on hpqc's AEAD, hash and KDF schemes, from an unmerged hpqc pull request
-(katzenpost/hpqc#189).
+Early: version 0.1.0. The wire format is version 2 and may change.
+
+fax pins hpqc to commit `96b2589`, the head of the unmerged pull request
+[katzenpost/hpqc#189](https://github.com/katzenpost/hpqc/pull/189). The AEAD,
+hash and KDF schemes fax uses are not on hpqc main yet. Once that and related
+hpqc pull requests merge, fax will move the pin to hpqc main or a release.
 
 ## License
 
